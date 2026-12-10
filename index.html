@@ -21,8 +21,8 @@
             appId: "1:429496606769:web:a62b8b9392e21b20468305"
         };
 
-        // Optional local fingerprint bridge endpoint (e.g. WebSocket or local HTTP bridge from USB/OTG scanner SDK)
-        const LOCAL_SCANNER_WS_URL = "ws://127.0.0.1:8443/fingerprint";
+        // Future dedicated fingerprint scanner bridge endpoint (for later hardware purchase)
+        const FUTURE_SCANNER_WS_URL = "ws://127.0.0.1:8443/fingerprint";
 
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
@@ -79,7 +79,6 @@
             }
         }
 
-        // Compresses uploaded/camera images to keep Firestore documents well under size limits
         function compressImageFile(file, maxWidth = 640, quality = 0.72) {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
@@ -122,30 +121,80 @@
         function resetFingerprintState() {
             matchedCriminalBiodata = null;
             fingerprintTemplateInput.value = "";
-            fingerprintStatus.textContent = "Faraha weli lama qaadin (Scanner ready)";
-            fingerprintStatus.className = "text-xs text-slate-500 mt-1";
+            fingerprintStatus.textContent = "Tijaabo: Taabo 'Scan Fingerprint' si aad u isticmaasho sensor-ka telefoonka";
+            fingerprintStatus.className = "text-xs text-slate-500 mt-0.5";
             repeatAlertBox.classList.add("hidden");
             repeatAlertBox.innerHTML = "";
         }
 
-        // Normalizes biometric template/code for consistent matching
         function normalizeTemplate(raw) {
             return (raw || "").trim().toUpperCase().replace(/\s+/g, "");
         }
 
-        // Requests scan from a local fingerprint scanner bridge, with a quick manual/test fallback if no local service is running
-        function captureFingerprintFromScanner() {
+        function randomBytes(length = 16) {
+            const arr = new Uint8Array(length);
+            crypto.getRandomValues(arr);
+            return arr;
+        }
+
+        function bytesToHex(buffer) {
+            return Array.from(new Uint8Array(buffer))
+                .map((b) => b.toString(16).padStart(2, "0"))
+                .join("")
+                .toUpperCase();
+        }
+
+        // Triggers the phone's built-in biometric sensor (fingerprint / face) via WebAuthn for testing
+        async function triggerPhoneBiometricPrompt(testLabel = "SUSPECT-TEST") {
+            if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.create) {
+                return null;
+            }
+
+            const rpId = window.location.hostname || "localhost";
+            const cleanLabel = normalizeTemplate(testLabel) || "SUSPECT";
+            const userIdBytes = new TextEncoder().encode(`BIO_${cleanLabel}_${Date.now()}`.slice(0, 64));
+
+            const credential = await navigator.credentials.create({
+                publicKey: {
+                    challenge: randomBytes(32),
+                    rp: {
+                        name: "Xafiiska Nabadgalyada DDS - Test",
+                        id: rpId
+                    },
+                    user: {
+                        id: userIdBytes,
+                        name: `${cleanLabel.toLowerCase()}@test.local`,
+                        displayName: `Test Scan ${cleanLabel}`
+                    },
+                    pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+                    authenticatorSelection: {
+                        authenticatorAttachment: "platform",
+                        userVerification: "required",
+                        residentKey: "discouraged"
+                    },
+                    timeout: 45000,
+                    attestation: "none"
+                }
+            });
+
+            if (!credential || !credential.rawId) return null;
+            const hexId = bytesToHex(credential.rawId).slice(0, 16);
+            return `PHONE-BIO-${hexId}`;
+        }
+
+        // Future dedicated hardware scanner bridge hook (for when you buy a physical fingerprint scanner later)
+        function captureFromFutureScanner() {
             return new Promise((resolve) => {
                 let settled = false;
                 try {
-                    const ws = new WebSocket(LOCAL_SCANNER_WS_URL);
+                    const ws = new WebSocket(FUTURE_SCANNER_WS_URL);
                     const timeout = setTimeout(() => {
                         if (!settled) {
                             settled = true;
                             try { ws.close(); } catch (_) {}
                             resolve(null);
                         }
-                    }, 2500);
+                    }, 1200);
 
                     ws.onopen = () => {
                         ws.send(JSON.stringify({ action: "CAPTURE_FINGERPRINT" }));
@@ -220,25 +269,36 @@
         }
 
         async function handleFingerprintScan() {
-            fingerprintStatus.textContent = "Fadlan faraha saar qalabka fingerprint-ka...";
+            fingerprintStatus.textContent = "Fadlan faraha saar sensor-ka telefoonka (Testing)...";
             fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
 
-            let templateVal = await captureFingerprintFromScanner();
+            // 1. Check if future external scanner bridge is connected
+            let scanCode = await captureFromFutureScanner();
 
-            // Fallback when testing in browser without a local USB scanner bridge running
-            if (!templateVal) {
+            // 2. Otherwise use the phone's built-in biometric sensor (WebAuthn) for testing
+            if (!scanCode) {
+                const typedName = document.getElementById('suspectName').value.trim();
+                try {
+                    scanCode = await triggerPhoneBiometricPrompt(typedName || "SUSPECT");
+                } catch (bioErr) {
+                    console.warn("Phone biometric prompt skipped/unavailable:", bioErr);
+                }
+            }
+
+            // 3. Fallback if browser/HTTP blocks WebAuthn or user cancels sensor prompt
+            if (!scanCode) {
                 const manualInput = prompt(
-                    "Qalabka scanner-ka tooska ah lama helin. Geli koodka/template-ka faraha (tusaale: FP-1001) si loo baaro biodata-ga:"
+                    "Sensor-ka telefoonka lama helin ama waa la xiray (HTTPS ayaa loo baahan yahay). Geli koodka tijaabada ee faraha (tusaale: FP-TEST-01):"
                 );
                 if (!manualInput || !manualInput.trim()) {
                     fingerprintStatus.textContent = "Baarista faraha waa la joojiyay.";
                     fingerprintStatus.className = "text-xs text-amber-600 mt-1";
                     return;
                 }
-                templateVal = manualInput.trim();
+                scanCode = manualInput.trim();
             }
 
-            const normalized = normalizeTemplate(templateVal);
+            const normalized = normalizeTemplate(scanCode);
             fingerprintTemplateInput.value = normalized;
             fingerprintStatus.textContent = "Waa la hubinayaa biodata-ga eedaysanaha...";
             fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
@@ -844,18 +904,18 @@
                     <!-- REPEAT OFFENDER ALERT BOX -->
                     <div id="repeatOffenderAlert" class="hidden p-4 rounded-xl border-2 border-red-400 bg-red-50"></div>
 
-                    <!-- FINGERPRINT SCANNER ACTION BAR -->
+                    <!-- PHONE BIOMETRIC SCANNER ACTION BAR (FOR TESTING) -->
                     <div class="p-4 rounded-xl border border-blue-200 bg-blue-50/50 space-y-2">
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                             <div>
-                                <p class="text-sm font-bold text-slate-900">👆 Faraha Eedaysanaha (Fingerprint Scan & Biodata)</p>
-                                <p id="fingerprintStatus" class="text-xs text-slate-500 mt-0.5">Faraha weli lama qaadin (Scanner ready)</p>
+                                <p class="text-sm font-bold text-slate-900">👆 Faraha Eedaysanaha (Phone Sensor Test)</p>
+                                <p id="fingerprintStatus" class="text-xs text-slate-500 mt-0.5">Tijaabo: Taabo 'Scan Fingerprint' si aad u isticmaasho sensor-ka telefoonka</p>
                             </div>
                             <button type="button" id="scanFingerprintBtn" class="bg-[#2563eb] hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm transition shrink-0">
                                 Scan Fingerprint
                             </button>
                         </div>
-                        <input type="text" id="suspectFingerprintTemplate" required readonly class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white text-slate-800 text-xs font-mono outline-none" placeholder="Guji 'Scan Fingerprint' si aad u qabato template-ka faraha...">
+                        <input type="text" id="suspectFingerprintTemplate" required readonly class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white text-slate-800 text-xs font-mono outline-none" placeholder="Koodka tijaabada ee faraha ayaa halkan ka soo muuqan doona...">
                     </div>
 
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
