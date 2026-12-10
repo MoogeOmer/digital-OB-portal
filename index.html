@@ -10,7 +10,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
         import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-        import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, getDocs, query, where, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, getDocs, query, where, runTransaction, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyC4fVazGFMzGuGx3XfYAVLIp8m-XD3lBOQ",
@@ -21,13 +21,16 @@
             appId: "1:429496606769:web:a62b8b9392e21b20468305"
         };
 
+        // Optional local fingerprint bridge endpoint (e.g. WebSocket or local HTTP bridge from USB/OTG scanner SDK)
+        const LOCAL_SCANNER_WS_URL = "ws://127.0.0.1:8443/fingerprint";
+
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
         const db = getFirestore(app);
 
         window.appAuth = auth;
         window.appDb = db;
-        window.firebaseFns = { signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, getDocs, query, where, serverTimestamp };
+        window.firebaseFns = { signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, getDocs, query, where, runTransaction, serverTimestamp };
 
         const loginView = document.getElementById('loginView');
         const loadingView = document.getElementById('loadingView');
@@ -44,11 +47,19 @@
         const createStationSuccess = document.getElementById('createStationSuccess');
         const togglePasswordBtn = document.getElementById('togglePasswordBtn');
         const loginPasswordInput = document.getElementById('loginPassword');
+        const scanFingerprintBtn = document.getElementById('scanFingerprintBtn');
+        const fingerprintStatus = document.getElementById('fingerprintStatus');
+        const fingerprintTemplateInput = document.getElementById('suspectFingerprintTemplate');
+        const repeatAlertBox = document.getElementById('repeatOffenderAlert');
+        const suspectImageInput = document.getElementById('suspectImageInput');
+        const suspectImagePreview = document.getElementById('suspectImagePreview');
 
         let allStationCases = [];
         let allCasesMap = {};
         let currentKebeleId = '';
         let pendingDeleteId = null;
+        let matchedCriminalBiodata = null;
+        let suspectImageBase64 = '';
 
         function setAutomaticDate() {
             const obDateInput = document.getElementById('obDate');
@@ -58,6 +69,215 @@
             obDateInput.value = now.toISOString().slice(0, 16);
         }
         setAutomaticDate();
+
+        function resetSuspectImage() {
+            suspectImageBase64 = '';
+            if (suspectImageInput) suspectImageInput.value = '';
+            if (suspectImagePreview) {
+                suspectImagePreview.src = '';
+                suspectImagePreview.classList.add('hidden');
+            }
+        }
+
+        // Compresses uploaded/camera images to keep Firestore documents well under size limits
+        function compressImageFile(file, maxWidth = 640, quality = 0.72) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+                        const canvas = document.createElement('canvas');
+                        canvas.width = Math.round(img.width * scale);
+                        canvas.height = Math.round(img.height * scale);
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        resolve(canvas.toDataURL('image/jpeg', quality));
+                    };
+                    img.onerror = reject;
+                    img.src = event.target.result;
+                };
+                reader.onerror = reject;
+                reader.readAsDataURL(file);
+            });
+        }
+
+        suspectImageInput.addEventListener('change', async (event) => {
+            const file = event.target.files && event.target.files[0];
+            if (!file) {
+                resetSuspectImage();
+                return;
+            }
+            try {
+                suspectImageBase64 = await compressImageFile(file);
+                suspectImagePreview.src = suspectImageBase64;
+                suspectImagePreview.classList.remove('hidden');
+            } catch (err) {
+                console.error("Image processing error:", err);
+                alert("Cilad ayaa dhacday soo gelinta sawirka.");
+                resetSuspectImage();
+            }
+        });
+
+        function resetFingerprintState() {
+            matchedCriminalBiodata = null;
+            fingerprintTemplateInput.value = "";
+            fingerprintStatus.textContent = "Faraha weli lama qaadin (Scanner ready)";
+            fingerprintStatus.className = "text-xs text-slate-500 mt-1";
+            repeatAlertBox.classList.add("hidden");
+            repeatAlertBox.innerHTML = "";
+        }
+
+        // Normalizes biometric template/code for consistent matching
+        function normalizeTemplate(raw) {
+            return (raw || "").trim().toUpperCase().replace(/\s+/g, "");
+        }
+
+        // Requests scan from a local fingerprint scanner bridge, with a quick manual/test fallback if no local service is running
+        function captureFingerprintFromScanner() {
+            return new Promise((resolve) => {
+                let settled = false;
+                try {
+                    const ws = new WebSocket(LOCAL_SCANNER_WS_URL);
+                    const timeout = setTimeout(() => {
+                        if (!settled) {
+                            settled = true;
+                            try { ws.close(); } catch (_) {}
+                            resolve(null);
+                        }
+                    }, 2500);
+
+                    ws.onopen = () => {
+                        ws.send(JSON.stringify({ action: "CAPTURE_FINGERPRINT" }));
+                    };
+
+                    ws.onmessage = (event) => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timeout);
+                        try {
+                            const data = JSON.parse(event.data);
+                            resolve(data.template || data.fingerprintId || null);
+                        } catch (_) {
+                            resolve(String(event.data || "").trim() || null);
+                        }
+                        try { ws.close(); } catch (_) {}
+                    };
+
+                    ws.onerror = () => {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeout);
+                            resolve(null);
+                        }
+                    };
+                } catch (_) {
+                    if (!settled) {
+                        settled = true;
+                        resolve(null);
+                    }
+                }
+            });
+        }
+
+        async function lookupCriminalByFingerprint(templateValue) {
+            const normalized = normalizeTemplate(templateValue);
+            if (!normalized) return null;
+
+            const q = query(collection(db, "criminals"), where("fingerprintTemplate", "==", normalized));
+            const snap = await getDocs(q);
+            if (snap.empty) return null;
+
+            const docSnap = snap.docs[0];
+            return { id: docSnap.id, ...docSnap.data() };
+        }
+
+        function showRepeatOffenderAlert(biodata) {
+            const stationsList = Array.isArray(biodata.stations) && biodata.stations.length > 0
+                ? biodata.stations.join(", ")
+                : "Lama xusin";
+
+            const photoHtml = biodata.photoBase64
+                ? `<img src="${biodata.photoBase64}" alt="Sawirka Biodata" class="w-16 h-16 rounded-lg object-cover border border-red-300 shrink-0">`
+                : '';
+
+            repeatAlertBox.innerHTML = `
+                <div class="font-extrabold text-sm text-red-900 flex items-center justify-between gap-2">
+                    <span>⚠️ DIGNIIN: EEDAYSAHAAN HORAY AYUU UGA SOO MUUQDAY NIDAAMKA (REPEAT OFFENDER)</span>
+                    <span class="bg-red-700 text-white text-xs px-2.5 py-0.5 rounded-full shrink-0">${biodata.caseCount || 1} Kiis</span>
+                </div>
+                <div class="mt-2 flex items-start gap-3 text-xs text-red-950 bg-white/80 p-2.5 rounded-lg border border-red-200">
+                    ${photoHtml}
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 flex-1">
+                        <p><strong>ID-ga Eedaysanaha:</strong> ${biodata.criminalId || biodata.id}</p>
+                        <p><strong>Magaca Biodata:</strong> ${biodata.fullName || 'Lama hayo'}</p>
+                        <p><strong>Telefoonka:</strong> ${biodata.phone || 'Lama hayo'}</p>
+                        <p><strong>Saldhigyadii Hore:</strong> ${stationsList}</p>
+                    </div>
+                </div>
+            `;
+            repeatAlertBox.classList.remove("hidden");
+        }
+
+        async function handleFingerprintScan() {
+            fingerprintStatus.textContent = "Fadlan faraha saar qalabka fingerprint-ka...";
+            fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
+
+            let templateVal = await captureFingerprintFromScanner();
+
+            // Fallback when testing in browser without a local USB scanner bridge running
+            if (!templateVal) {
+                const manualInput = prompt(
+                    "Qalabka scanner-ka tooska ah lama helin. Geli koodka/template-ka faraha (tusaale: FP-1001) si loo baaro biodata-ga:"
+                );
+                if (!manualInput || !manualInput.trim()) {
+                    fingerprintStatus.textContent = "Baarista faraha waa la joojiyay.";
+                    fingerprintStatus.className = "text-xs text-amber-600 mt-1";
+                    return;
+                }
+                templateVal = manualInput.trim();
+            }
+
+            const normalized = normalizeTemplate(templateVal);
+            fingerprintTemplateInput.value = normalized;
+            fingerprintStatus.textContent = "Waa la hubinayaa biodata-ga eedaysanaha...";
+            fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
+
+            try {
+                const existingCriminal = await lookupCriminalByFingerprint(normalized);
+                if (existingCriminal) {
+                    matchedCriminalBiodata = existingCriminal;
+                    const nameField = document.getElementById('suspectName');
+                    const phoneField = document.getElementById('suspectPhone');
+                    if (existingCriminal.fullName && !nameField.value.trim()) {
+                        nameField.value = existingCriminal.fullName;
+                    }
+                    if (existingCriminal.phone && !phoneField.value.trim()) {
+                        phoneField.value = existingCriminal.phone;
+                    }
+                    if (existingCriminal.photoBase64 && !suspectImageBase64) {
+                        suspectImageBase64 = existingCriminal.photoBase64;
+                        suspectImagePreview.src = suspectImageBase64;
+                        suspectImagePreview.classList.remove('hidden');
+                    }
+                    showRepeatOffenderAlert(existingCriminal);
+                    fingerprintStatus.textContent = `Faraha waa la aqoonsaday (${existingCriminal.criminalId || existingCriminal.id}) - Kiis hore ayaa laga helay!`;
+                    fingerprintStatus.className = "text-xs text-red-700 font-bold mt-1";
+                } else {
+                    matchedCriminalBiodata = null;
+                    repeatAlertBox.classList.add("hidden");
+                    repeatAlertBox.innerHTML = "";
+                    fingerprintStatus.textContent = "Far cusub (First-Time): Biodata-ga cusub ayaa la keydin doonaa marka la diiwaan geliyo.";
+                    fingerprintStatus.className = "text-xs text-emerald-700 font-semibold mt-1";
+                }
+            } catch (err) {
+                console.error("Fingerprint lookup error:", err);
+                fingerprintStatus.textContent = "Cilad ayaa ka dhacday baarista faraha.";
+                fingerprintStatus.className = "text-xs text-red-600 mt-1";
+            }
+        }
+
+        scanFingerprintBtn.addEventListener('click', handleFingerprintScan);
 
         togglePasswordBtn.addEventListener('click', () => {
             const isPassword = loginPasswordInput.type === 'password';
@@ -130,28 +350,116 @@
             await signOut(auth);
         });
 
+        async function saveOrUpdateCriminalBiodata({ fingerprintTemplate, fullName, phone, photoBase64, station }) {
+            const counterRef = doc(db, "metadata", "criminal_counter");
+            const existingQuery = query(collection(db, "criminals"), where("fingerprintTemplate", "==", fingerprintTemplate));
+            const existingSnap = await getDocs(existingQuery);
+
+            if (!existingSnap.empty) {
+                const existingDoc = existingSnap.docs[0];
+                const prevData = existingDoc.data();
+                const updatedCount = (prevData.caseCount || 1) + 1;
+                const stationsSet = new Set(Array.isArray(prevData.stations) ? prevData.stations : []);
+                if (station) stationsSet.add(station);
+
+                const updatedBiodata = {
+                    fullName: fullName || prevData.fullName || "Lama yaqaan",
+                    phone: phone || prevData.phone || "",
+                    photoBase64: photoBase64 || prevData.photoBase64 || "",
+                    caseCount: updatedCount,
+                    stations: Array.from(stationsSet),
+                    lastStation: station,
+                    lastSeenDate: new Date().toISOString(),
+                    updatedAt: serverTimestamp()
+                };
+
+                await updateDoc(doc(db, "criminals", existingDoc.id), updatedBiodata);
+                return {
+                    criminalId: prevData.criminalId || existingDoc.id,
+                    isRepeatOffender: true,
+                    priorCasesCount: prevData.caseCount || 1
+                };
+            }
+
+            const newCriminalId = await runTransaction(db, async (transaction) => {
+                const counterDoc = await transaction.get(counterRef);
+                const nextNum = (counterDoc.exists() ? counterDoc.data().lastNumber : 0) + 1;
+                const formattedCriminalId = `CRIM-${String(nextNum).padStart(4, "0")}`;
+
+                transaction.set(counterRef, { lastNumber: nextNum }, { merge: true });
+                transaction.set(doc(db, "criminals", formattedCriminalId), {
+                    criminalId: formattedCriminalId,
+                    fingerprintTemplate,
+                    fullName,
+                    phone: phone || "",
+                    photoBase64: photoBase64 || "",
+                    caseCount: 1,
+                    stations: station ? [station] : [],
+                    firstStation: station,
+                    lastStation: station,
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp()
+                });
+
+                return formattedCriminalId;
+            });
+
+            return {
+                criminalId: newCriminalId,
+                isRepeatOffender: false,
+                priorCasesCount: 0
+            };
+        }
+
         obForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             setAutomaticDate();
 
-            const recordData = {
-                kebeleid: currentKebeleId,
-                date: document.getElementById('obDate').value,
-                complainantName: document.getElementById('complainantName').value.trim(),
-                complainantPhone: document.getElementById('complainantPhone').value.trim(),
-                suspectName: document.getElementById('suspectName').value.trim(),
-                suspectFingerprint: document.getElementById('suspectFingerprint').value.trim(),
-                suspectPhone: document.getElementById('suspectPhone').value.trim(),
-                description: document.getElementById('caseDetails').value.trim(),
-                officerName: document.getElementById('registeringOfficer').value.trim(),
-                status: "Furan / Socda",
-                createdAt: serverTimestamp()
-            };
+            const rawFingerprint = normalizeTemplate(fingerprintTemplateInput.value);
+            if (!rawFingerprint) {
+                alert("Fadlan marka hore guji 'Scan Fingerprint' si aad u qaado faraha eedaysanaha.");
+                return;
+            }
+
+            const suspectNameVal = document.getElementById('suspectName').value.trim();
+            const suspectPhoneVal = document.getElementById('suspectPhone').value.trim();
 
             try {
+                const bioResult = await saveOrUpdateCriminalBiodata({
+                    fingerprintTemplate: rawFingerprint,
+                    fullName: suspectNameVal,
+                    phone: suspectPhoneVal,
+                    photoBase64: suspectImageBase64,
+                    station: currentKebeleId
+                });
+
+                const recordData = {
+                    kebeleid: currentKebeleId,
+                    date: document.getElementById('obDate').value,
+                    complainantName: document.getElementById('complainantName').value.trim(),
+                    complainantPhone: document.getElementById('complainantPhone').value.trim(),
+                    suspectName: suspectNameVal,
+                    suspectFingerprint: rawFingerprint,
+                    criminalId: bioResult.criminalId,
+                    isRepeatOffender: bioResult.isRepeatOffender,
+                    priorCasesCount: bioResult.priorCasesCount,
+                    suspectPhone: suspectPhoneVal,
+                    suspectImage: suspectImageBase64 || '',
+                    description: document.getElementById('caseDetails').value.trim(),
+                    officerName: document.getElementById('registeringOfficer').value.trim(),
+                    status: "Furan / Socda",
+                    createdAt: serverTimestamp()
+                };
+
                 await addDoc(collection(db, "occurrence_books"), recordData);
-                alert("Kiiska si guul leh ayaa loo diiwaan galiyay!");
+                alert(
+                    bioResult.isRepeatOffender
+                        ? `Kiiska waa la diiwaan geliyay! DIGNIIN: Eedaysanaha (${bioResult.criminalId}) wuxuu leeyahay ${bioResult.priorCasesCount} kiis oo hore.`
+                        : `Kiiska iyo biodata-ga eedaysanaha (${bioResult.criminalId}) si guul leh ayaa loo diiwaan geliyay!`
+                );
                 obForm.reset();
+                resetSuspectImage();
+                resetFingerprintState();
                 setAutomaticDate();
                 loadStationCases(db, currentKebeleId);
             } catch (err) {
@@ -239,18 +547,28 @@
                 const dacwoodeName = item.complainantName || item.informantName || 'Lama hayo';
                 const dacwoodePhone = item.complainantPhone || item.informantPhone || 'Lama hayo';
                 const fingerprintText = item.suspectFingerprint || 'Lama gelin';
+                const imgHtml = item.suspectImage
+                    ? `<div class="mt-2"><img src="${item.suspectImage}" alt="Sawirka Eedaysanaha" class="w-20 h-20 object-cover rounded-lg border border-slate-200 shadow-xs"></div>`
+                    : '';
+                const repeatBadge = item.isRepeatOffender
+                    ? `<span class="text-xs px-2 py-0.5 rounded-full font-bold bg-red-100 text-red-800">Repeat Offender (${item.priorCasesCount || 1} hore)</span>`
+                    : `<span class="text-xs px-2 py-0.5 rounded-full font-semibold bg-slate-200 text-slate-700">First-Time</span>`;
 
                 const div = document.createElement('div');
                 div.className = "p-4 border border-slate-200 rounded-xl bg-slate-50 space-y-2 shadow-sm text-sm";
                 div.innerHTML = `
-                    <div class="flex justify-between items-center border-b border-slate-200 pb-1.5">
-                        <span class="font-bold text-slate-900 text-base">Eedaysane: ${item.suspectName || 'Lama yaqaan'}</span>
-                        <span class="text-xs px-2.5 py-0.5 rounded-full font-semibold ${statusColor}">${item.status || 'Furan / Socda'}</span>
+                    <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-200 pb-1.5">
+                        <span class="font-bold text-slate-900 text-base">Eedaysane: ${item.suspectName || 'Lama yaqaan'} ${item.criminalId ? `(${item.criminalId})` : ''}</span>
+                        <div class="flex items-center gap-1.5">
+                            ${repeatBadge}
+                            <span class="text-xs px-2.5 py-0.5 rounded-full font-semibold ${statusColor}">${item.status || 'Furan / Socda'}</span>
+                        </div>
                     </div>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-slate-700">
                         <p><strong>Dacwoodaha:</strong> ${dacwoodeName} (${dacwoodePhone})</p>
                         <p><strong>Lambarka Eedaysanaha:</strong> ${item.suspectPhone || 'Ikhtiyaari / Lama hayo'}</p>
                     </div>
+                    ${imgHtml}
                     <p class="text-xs text-slate-700 bg-blue-50/70 px-2.5 py-1.5 rounded-lg border border-blue-100">
                         <strong>Faraha Eedaysanaha:</strong> ${fingerprintText}
                     </p>
@@ -347,11 +665,15 @@
                         const dacwoodeName = item.complainantName || item.informantName || 'Lama hayo';
                         const dacwoodePhone = item.complainantPhone || item.informantPhone || 'Lama hayo';
                         const fingerprintText = item.suspectFingerprint || 'Lama gelin';
+                        const imgHtml = item.suspectImage
+                            ? `<div class="mt-2"><img src="${item.suspectImage}" alt="Sawirka Eedaysanaha" class="w-20 h-20 object-cover rounded-lg border border-slate-200 shadow-xs"></div>`
+                            : '';
+                        const repeatTag = item.isRepeatOffender ? ` · <span class="text-red-700 font-bold">Repeat (${item.priorCasesCount || 1} hore)</span>` : '';
 
                         casesHtml += `
                             <div class="p-3 bg-white border-t border-slate-200 space-y-1 text-sm">
                                 <div class="flex justify-between items-center font-bold text-slate-900">
-                                    <span>Eedaysane: ${item.suspectName || 'Lama yaqaan'}</span>
+                                    <span>Eedaysane: ${item.suspectName || 'Lama yaqaan'} ${item.criminalId ? `(${item.criminalId})` : ''}${repeatTag}</span>
                                     <div class="flex items-center space-x-2">
                                         <span class="text-xs px-2 py-0.5 rounded-full font-semibold ${statusColor}">${item.status || 'Furan / Socda'}</span>
                                         <button onclick="deleteCaseRecord('${item.id}', this)" class="bg-red-600 hover:bg-red-700 text-white px-2.5 py-0.5 rounded text-xs font-semibold">Tirtir</button>
@@ -360,6 +682,7 @@
                                 <p><strong>Dacwoodaha:</strong> ${dacwoodeName} (${dacwoodePhone})</p>
                                 <p><strong>Lambarka Eedaysanaha:</strong> ${item.suspectPhone || 'Ikhtiyaari / Lama hayo'}</p>
                                 <p><strong>Faraha Eedaysanaha:</strong> ${fingerprintText}</p>
+                                ${imgHtml}
                                 <p class="text-slate-600"><strong>Faahfaahin:</strong> ${item.description || ''}</p>
                                 <p class="text-xs text-slate-500 pt-1">Sarkaalka Diiwaan Geliyay: ${item.officerName || 'Lama hayo'} | Taariikhda: ${item.date || ''}</p>
                             </div>
@@ -518,18 +841,40 @@
                         </div>
                     </div>
 
-                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        <div>
-                            <label for="suspectName" class="block text-sm font-semibold text-slate-700 mb-1">Magaca Eedaysanaha</label>
-                            <input type="text" id="suspectName" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Gali magaca eedaysanaha...">
+                    <!-- REPEAT OFFENDER ALERT BOX -->
+                    <div id="repeatOffenderAlert" class="hidden p-4 rounded-xl border-2 border-red-400 bg-red-50"></div>
+
+                    <!-- FINGERPRINT SCANNER ACTION BAR -->
+                    <div class="p-4 rounded-xl border border-blue-200 bg-blue-50/50 space-y-2">
+                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                            <div>
+                                <p class="text-sm font-bold text-slate-900">👆 Faraha Eedaysanaha (Fingerprint Scan & Biodata)</p>
+                                <p id="fingerprintStatus" class="text-xs text-slate-500 mt-0.5">Faraha weli lama qaadin (Scanner ready)</p>
+                            </div>
+                            <button type="button" id="scanFingerprintBtn" class="bg-[#2563eb] hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm transition shrink-0">
+                                Scan Fingerprint
+                            </button>
                         </div>
+                        <input type="text" id="suspectFingerprintTemplate" required readonly class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white text-slate-800 text-xs font-mono outline-none" placeholder="Guji 'Scan Fingerprint' si aad u qabato template-ka faraha...">
+                    </div>
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div>
-                            <label for="suspectFingerprint" class="block text-sm font-semibold text-slate-700 mb-1">Faraha Eedaysanaha</label>
-                            <input type="text" id="suspectFingerprint" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Faraha / Fingerprint ID ama template...">
+                            <label for="suspectName" class="block text-sm font-semibold text-slate-700 mb-1">Magaca Eedaysanaha (Biodata)</label>
+                            <input type="text" id="suspectName" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Gali magaca eedaysanaha...">
                         </div>
                         <div>
                             <label for="suspectPhone" class="block text-sm font-semibold text-slate-700 mb-1">Lambarkiisa (Ikhtiyaari / Optional)</label>
                             <input type="text" id="suspectPhone" class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="09XXXXXXXX (Ikhtiyaari)">
+                        </div>
+                    </div>
+
+                    <!-- SUSPECT PHOTO: CAMERA OR FILE UPLOAD -->
+                    <div>
+                        <label for="suspectImageInput" class="block text-sm font-semibold text-slate-700 mb-1">Sawirka Eedaysanaha (Kaamirada ama Soo Geli Fayl)</label>
+                        <input type="file" id="suspectImageInput" accept="image/*" capture="environment" class="w-full px-3 py-1.5 border border-slate-200 rounded-xl bg-white text-sm outline-none file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-[#2563eb] hover:file:bg-blue-100">
+                        <div class="mt-2">
+                            <img id="suspectImagePreview" alt="Sawirka Eedaysanaha" class="w-24 h-24 object-cover rounded-lg border border-slate-200 shadow-xs hidden">
                         </div>
                     </div>
 
@@ -544,7 +889,7 @@
                     </div>
 
                     <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 rounded-xl transition shadow-xs">
-                        Diiwaan Gali Kiiskaan
+                        Diiwaan Gali Kiiskaan & Biodata-ga
                     </button>
                 </form>
             </div>
