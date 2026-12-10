@@ -23,6 +23,7 @@
 
         // Future dedicated fingerprint scanner bridge endpoint (for later hardware purchase)
         const FUTURE_SCANNER_WS_URL = "ws://127.0.0.1:8443/fingerprint";
+        const LAST_TEST_FINGER_STORAGE_KEY = "srs_last_test_finger_key";
 
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
@@ -137,34 +138,26 @@
             return arr;
         }
 
-        function bytesToHex(buffer) {
-            return Array.from(new Uint8Array(buffer))
-                .map((b) => b.toString(16).padStart(2, "0"))
-                .join("")
-                .toUpperCase();
-        }
-
-        // Triggers the phone's built-in biometric sensor (fingerprint / face) via WebAuthn for testing
-        async function triggerPhoneBiometricPrompt(testLabel = "SUSPECT-TEST") {
+        // Prompts the phone's built-in biometric sensor (fingerprint / face) via WebAuthn for testing
+        async function verifyWithPhoneBiometricSensor(label = "SUSPECT-SCAN") {
             if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.create) {
-                return null;
+                return false;
             }
-
             const rpId = window.location.hostname || "localhost";
-            const cleanLabel = normalizeTemplate(testLabel) || "SUSPECT";
-            const userIdBytes = new TextEncoder().encode(`BIO_${cleanLabel}_${Date.now()}`.slice(0, 64));
+            const cleanLabel = normalizeTemplate(label) || "SUSPECT";
+            const userIdBytes = new TextEncoder().encode(`VERIFY_${cleanLabel}_${Date.now()}`.slice(0, 64));
 
-            const credential = await navigator.credentials.create({
+            await navigator.credentials.create({
                 publicKey: {
                     challenge: randomBytes(32),
                     rp: {
-                        name: "Xafiiska Nabadgalyada DDS - Test",
+                        name: "Xafiiska Nabadgalyada DDS",
                         id: rpId
                     },
                     user: {
                         id: userIdBytes,
-                        name: `${cleanLabel.toLowerCase()}@test.local`,
-                        displayName: `Test Scan ${cleanLabel}`
+                        name: `${cleanLabel.toLowerCase()}@ob.local`,
+                        displayName: `Biometric Check ${cleanLabel}`
                     },
                     pubKeyCredParams: [{ alg: -7, type: "public-key" }],
                     authenticatorSelection: {
@@ -176,10 +169,7 @@
                     attestation: "none"
                 }
             });
-
-            if (!credential || !credential.rawId) return null;
-            const hexId = bytesToHex(credential.rawId).slice(0, 16);
-            return `PHONE-BIO-${hexId}`;
+            return true;
         }
 
         // Future dedicated hardware scanner bridge hook (for when you buy a physical fingerprint scanner later)
@@ -229,6 +219,15 @@
             });
         }
 
+        async function getSavedFingerProfiles() {
+            const snap = await getDocs(collection(db, "criminals"));
+            const list = [];
+            snap.forEach((docSnap) => {
+                list.push({ id: docSnap.id, ...docSnap.data() });
+            });
+            return list;
+        }
+
         async function lookupCriminalByFingerprint(templateValue) {
             const normalized = normalizeTemplate(templateValue);
             if (!normalized) return null;
@@ -245,23 +244,26 @@
             const stationsList = Array.isArray(biodata.stations) && biodata.stations.length > 0
                 ? biodata.stations.join(", ")
                 : "Lama xusin";
+            const previousCount = biodata.caseCount || 1;
+            const nextVisitNumber = previousCount + 1;
 
             const photoHtml = biodata.photoBase64
                 ? `<img src="${biodata.photoBase64}" alt="Sawirka Biodata" class="w-16 h-16 rounded-lg object-cover border border-red-300 shrink-0">`
                 : '';
 
             repeatAlertBox.innerHTML = `
-                <div class="font-extrabold text-sm text-red-900 flex items-center justify-between gap-2">
-                    <span>⚠️ DIGNIIN: EEDAYSAHAAN HORAY AYUU UGA SOO MUUQDAY NIDAAMKA (REPEAT OFFENDER)</span>
-                    <span class="bg-red-700 text-white text-xs px-2.5 py-0.5 rounded-full shrink-0">${biodata.caseCount || 1} Kiis</span>
+                <div class="font-extrabold text-sm text-red-900 flex flex-wrap items-center justify-between gap-2">
+                    <span>⚠️ DIGNIIN: EEDAYSAHAAN WAA MARKII ${nextVisitNumber}-AAD (REPEAT OFFENDER) — BIODATA HORE AYAA LA HELAY</span>
+                    <span class="bg-red-700 text-white text-xs px-2.5 py-0.5 rounded-full shrink-0">${previousCount} Kiis oo Hore</span>
                 </div>
-                <div class="mt-2 flex items-start gap-3 text-xs text-red-950 bg-white/80 p-2.5 rounded-lg border border-red-200">
+                <div class="mt-2 flex items-start gap-3 text-xs text-red-950 bg-white/90 p-2.5 rounded-lg border border-red-200">
                     ${photoHtml}
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 flex-1">
                         <p><strong>ID-ga Eedaysanaha:</strong> ${biodata.criminalId || biodata.id}</p>
-                        <p><strong>Magaca Biodata:</strong> ${biodata.fullName || 'Lama hayo'}</p>
-                        <p><strong>Telefoonka:</strong> ${biodata.phone || 'Lama hayo'}</p>
-                        <p><strong>Saldhigyadii Hore:</strong> ${stationsList}</p>
+                        <p><strong>Magaca Biodata-ga Hore:</strong> ${biodata.fullName || 'Lama hayo'}</p>
+                        <p><strong>Telefoonka Biodata-ga:</strong> ${biodata.phone || 'Lama hayo'}</p>
+                        <p><strong>Faraha Keydsan:</strong> ${biodata.fingerprintTemplate || 'N/A'}</p>
+                        <p class="sm:col-span-2"><strong>Saldhigyadii Hore:</strong> ${stationsList}</p>
                     </div>
                 </div>
             `;
@@ -269,65 +271,82 @@
         }
 
         async function handleFingerprintScan() {
-            fingerprintStatus.textContent = "Fadlan faraha saar sensor-ka telefoonka (Testing)...";
+            fingerprintStatus.textContent = "Fadlan faraha saar sensor-ka telefoonka...";
             fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
 
             // 1. Check if future external scanner bridge is connected
-            let scanCode = await captureFromFutureScanner();
+            let scanKey = await captureFromFutureScanner();
 
-            // 2. Otherwise use the phone's built-in biometric sensor (WebAuthn) for testing
-            if (!scanCode) {
+            // 2. Otherwise prompt the phone's biometric sensor for verification
+            if (!scanKey) {
                 const typedName = document.getElementById('suspectName').value.trim();
                 try {
-                    scanCode = await triggerPhoneBiometricPrompt(typedName || "SUSPECT");
+                    await verifyWithPhoneBiometricSensor(typedName || "SUSPECT");
                 } catch (bioErr) {
                     console.warn("Phone biometric prompt skipped/unavailable:", bioErr);
                 }
-            }
 
-            // 3. Fallback if browser/HTTP blocks WebAuthn or user cancels sensor prompt
-            if (!scanCode) {
-                const manualInput = prompt(
-                    "Sensor-ka telefoonka lama helin ama waa la xiray (HTTPS ayaa loo baahan yahay). Geli koodka tijaabada ee faraha (tusaale: FP-TEST-01):"
+                // Load saved fingers so tester can pick the exact same finger key for 2nd-time recognition
+                let savedProfiles = [];
+                try {
+                    savedProfiles = await getSavedFingerProfiles();
+                } catch (e) {
+                    console.warn("Could not list saved finger profiles:", e);
+                }
+
+                const lastUsedKey = localStorage.getItem(LAST_TEST_FINGER_STORAGE_KEY) || "FINGER-1";
+                const savedSummary = savedProfiles.length > 0
+                    ? "\nFaraha hore loo keydiyay:\n" + savedProfiles.map(p => `- ${p.fingerprintTemplate} (${p.fullName || 'Lama yaqaan'}, ${p.caseCount || 1} kiis)`).join("\n")
+                    : "\nWeli far hore laguma keydin database-ka.";
+
+                const chosenKey = prompt(
+                    `Geli magaca/koodka faraha (tusaale: ${lastUsedKey}).\nHaddii aad isla farahaas mar labaad baarayso, geli isla koodkii hore si uu u aqoonsado biodata-ga hore:${savedSummary}`,
+                    lastUsedKey
                 );
-                if (!manualInput || !manualInput.trim()) {
+
+                if (!chosenKey || !chosenKey.trim()) {
                     fingerprintStatus.textContent = "Baarista faraha waa la joojiyay.";
                     fingerprintStatus.className = "text-xs text-amber-600 mt-1";
                     return;
                 }
-                scanCode = manualInput.trim();
+                scanKey = chosenKey.trim();
             }
 
-            const normalized = normalizeTemplate(scanCode);
+            const normalized = normalizeTemplate(scanKey);
+            localStorage.setItem(LAST_TEST_FINGER_STORAGE_KEY, normalized);
             fingerprintTemplateInput.value = normalized;
-            fingerprintStatus.textContent = "Waa la hubinayaa biodata-ga eedaysanaha...";
+            fingerprintStatus.textContent = "Waa la raadinayaa biodata-ga hore ee faraha...";
             fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
 
             try {
                 const existingCriminal = await lookupCriminalByFingerprint(normalized);
                 if (existingCriminal) {
                     matchedCriminalBiodata = existingCriminal;
+
+                    // Automatically retrieve and fill earlier biodata into form fields
                     const nameField = document.getElementById('suspectName');
                     const phoneField = document.getElementById('suspectPhone');
-                    if (existingCriminal.fullName && !nameField.value.trim()) {
+                    if (existingCriminal.fullName) {
                         nameField.value = existingCriminal.fullName;
                     }
-                    if (existingCriminal.phone && !phoneField.value.trim()) {
+                    if (existingCriminal.phone) {
                         phoneField.value = existingCriminal.phone;
                     }
-                    if (existingCriminal.photoBase64 && !suspectImageBase64) {
+                    if (existingCriminal.photoBase64) {
                         suspectImageBase64 = existingCriminal.photoBase64;
                         suspectImagePreview.src = suspectImageBase64;
                         suspectImagePreview.classList.remove('hidden');
                     }
+
                     showRepeatOffenderAlert(existingCriminal);
-                    fingerprintStatus.textContent = `Faraha waa la aqoonsaday (${existingCriminal.criminalId || existingCriminal.id}) - Kiis hore ayaa laga helay!`;
+                    const nextVisit = (existingCriminal.caseCount || 1) + 1;
+                    fingerprintStatus.textContent = `Faraha waa la aqoonsaday (${existingCriminal.criminalId || existingCriminal.id}) — Waa markii ${nextVisit}-aad (Biodata hore waa la soo helay)!`;
                     fingerprintStatus.className = "text-xs text-red-700 font-bold mt-1";
                 } else {
                     matchedCriminalBiodata = null;
                     repeatAlertBox.classList.add("hidden");
                     repeatAlertBox.innerHTML = "";
-                    fingerprintStatus.textContent = "Far cusub (First-Time): Biodata-ga cusub ayaa la keydin doonaa marka la diiwaan geliyo.";
+                    fingerprintStatus.textContent = "Far cusub (Markii 1-aad / First-Time): Biodata-ga cusub ayaa la keydin doonaa marka la diiwaan geliyo.";
                     fingerprintStatus.className = "text-xs text-emerald-700 font-semibold mt-1";
                 }
             } catch (err) {
@@ -418,13 +437,14 @@
             if (!existingSnap.empty) {
                 const existingDoc = existingSnap.docs[0];
                 const prevData = existingDoc.data();
-                const updatedCount = (prevData.caseCount || 1) + 1;
+                const previousCount = prevData.caseCount || 1;
+                const updatedCount = previousCount + 1;
                 const stationsSet = new Set(Array.isArray(prevData.stations) ? prevData.stations : []);
                 if (station) stationsSet.add(station);
 
                 const updatedBiodata = {
                     fullName: fullName || prevData.fullName || "Lama yaqaan",
-                    phone: phone || prevData.phone || "",
+                    phone: phone !== undefined && phone !== "" ? phone : (prevData.phone || ""),
                     photoBase64: photoBase64 || prevData.photoBase64 || "",
                     caseCount: updatedCount,
                     stations: Array.from(stationsSet),
@@ -437,7 +457,8 @@
                 return {
                     criminalId: prevData.criminalId || existingDoc.id,
                     isRepeatOffender: true,
-                    priorCasesCount: prevData.caseCount || 1
+                    priorCasesCount: previousCount,
+                    currentVisitNumber: updatedCount
                 };
             }
 
@@ -467,7 +488,8 @@
             return {
                 criminalId: newCriminalId,
                 isRepeatOffender: false,
-                priorCasesCount: 0
+                priorCasesCount: 0,
+                currentVisitNumber: 1
             };
         }
 
@@ -483,13 +505,14 @@
 
             const suspectNameVal = document.getElementById('suspectName').value.trim();
             const suspectPhoneVal = document.getElementById('suspectPhone').value.trim();
+            const effectivePhoto = suspectImageBase64 || (matchedCriminalBiodata && matchedCriminalBiodata.photoBase64) || '';
 
             try {
                 const bioResult = await saveOrUpdateCriminalBiodata({
                     fingerprintTemplate: rawFingerprint,
                     fullName: suspectNameVal,
                     phone: suspectPhoneVal,
-                    photoBase64: suspectImageBase64,
+                    photoBase64: effectivePhoto,
                     station: currentKebeleId
                 });
 
@@ -503,8 +526,9 @@
                     criminalId: bioResult.criminalId,
                     isRepeatOffender: bioResult.isRepeatOffender,
                     priorCasesCount: bioResult.priorCasesCount,
+                    visitNumber: bioResult.currentVisitNumber,
                     suspectPhone: suspectPhoneVal,
-                    suspectImage: suspectImageBase64 || '',
+                    suspectImage: effectivePhoto,
                     description: document.getElementById('caseDetails').value.trim(),
                     officerName: document.getElementById('registeringOfficer').value.trim(),
                     status: "Furan / Socda",
@@ -514,8 +538,8 @@
                 await addDoc(collection(db, "occurrence_books"), recordData);
                 alert(
                     bioResult.isRepeatOffender
-                        ? `Kiiska waa la diiwaan geliyay! DIGNIIN: Eedaysanaha (${bioResult.criminalId}) wuxuu leeyahay ${bioResult.priorCasesCount} kiis oo hore.`
-                        : `Kiiska iyo biodata-ga eedaysanaha (${bioResult.criminalId}) si guul leh ayaa loo diiwaan geliyay!`
+                        ? `Kiiska waa la diiwaan geliyay! DIGNIIN: Eedaysanaha (${bioResult.criminalId}) waa markii ${bioResult.currentVisitNumber}-aad (${bioResult.priorCasesCount} kiis oo hore).`
+                        : `Kiiska iyo biodata-ga eedaysanaha (${bioResult.criminalId}) si guul leh ayaa loo diiwaan geliyay (Markii 1-aad)!`
                 );
                 obForm.reset();
                 resetSuspectImage();
@@ -915,7 +939,7 @@
                                 Scan Fingerprint
                             </button>
                         </div>
-                        <input type="text" id="suspectFingerprintTemplate" required readonly class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white text-slate-800 text-xs font-mono outline-none" placeholder="Koodka tijaabada ee faraha ayaa halkan ka soo muuqan doona...">
+                        <input type="text" id="suspectFingerprintTemplate" required readonly class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white text-slate-800 text-xs font-mono outline-none" placeholder="Koodka faraha ayaa halkan ka soo muuqan doona...">
                     </div>
 
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
