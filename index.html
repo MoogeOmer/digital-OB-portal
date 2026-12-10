@@ -93,6 +93,15 @@
         const gartayModalContent = document.getElementById('gartayModalContent');
         const gartayConfirmBtn = document.getElementById('gartayConfirmBtn');
 
+        // Region hierarchy store: { [zoneName]: { [woredaName]: string[] } }
+        let regionHierarchy = {};
+        let currentStationMeta = {
+            kebeleid: 'KB-00',
+            zoneOrCouncil: '',
+            woreda: '',
+            kebele: ''
+        };
+
         let allStationCases = [];
         let allAdminCases = [];
         let allCasesMap = {};
@@ -100,6 +109,7 @@
         let currentKebeleId = '';
         let currentUserEmail = '';
         let pendingDeleteId = null;
+        let purgeArmedKey = null;
         let matchedCriminalBiodata = null;
         let matchedOlderCases = [];
         let userInfoRequestsByCriminal = {};
@@ -132,6 +142,216 @@
             monthInput.value = now.toISOString().slice(0, 7); // YYYY-MM
         }
         initDefaultReportMonth();
+
+        function ensureHierarchyNode(zone, woreda, kebele) {
+            const z = (zone || "").trim();
+            const w = (woreda || "").trim();
+            const k = (kebele || "").trim();
+            if (!z) return;
+            if (!regionHierarchy[z]) regionHierarchy[z] = {};
+            if (w && !regionHierarchy[z][w]) regionHierarchy[z][w] = [];
+            if (w && k && !regionHierarchy[z][w].includes(k)) {
+                regionHierarchy[z][w].push(k);
+            }
+        }
+
+        async function loadRegionHierarchy(database) {
+            regionHierarchy = {};
+            try {
+                const snap = await getDocs(collection(database, "admin_regions"));
+                snap.forEach((d) => {
+                    const data = d.data();
+                    ensureHierarchyNode(data.zoneOrCouncil, data.woreda, data.kebele);
+                });
+            } catch (err) {
+                console.warn("Could not load admin_regions:", err);
+            }
+
+            try {
+                const usersSnap = await getDocs(collection(database, "users"));
+                usersSnap.forEach((d) => {
+                    const u = d.data();
+                    ensureHierarchyNode(u.zoneOrCouncil, u.woreda, u.kebele);
+                });
+            } catch (err) {
+                console.warn("Could not inspect users hierarchy:", err);
+            }
+
+            populateZoneSelects();
+        }
+
+        function populateZoneSelects() {
+            const zones = Object.keys(regionHierarchy).sort();
+            const regZoneSelect = document.getElementById('regZoneSelect');
+            const repZoneSelect = document.getElementById('reportZoneFilter');
+            const purgeZoneSelect = document.getElementById('purgeZoneSelect');
+
+            if (regZoneSelect) {
+                const prev = regZoneSelect.value;
+                regZoneSelect.innerHTML = `<option value="">-- Dooro Gobol (Zone) ama MM --</option>` +
+                    zones.map(z => `<option value="${escapeHtml(z)}">${escapeHtml(z)}</option>`).join("") +
+                    `<option value="__NEW_ZONE__">+ Abuur Gobol / MM Cusub...</option>`;
+                if (prev && zones.includes(prev)) regZoneSelect.value = prev;
+                handleRegZoneChange();
+            }
+
+            if (repZoneSelect) {
+                const prev = repZoneSelect.value;
+                repZoneSelect.innerHTML = `<option value="ALL">Dhammaan Gobolada / MM</option>` +
+                    zones.map(z => `<option value="${escapeHtml(z)}">${escapeHtml(z)}</option>`).join("");
+                if (prev) repZoneSelect.value = prev;
+                handleReportZoneChange();
+            }
+
+            if (purgeZoneSelect) {
+                const prev = purgeZoneSelect.value;
+                purgeZoneSelect.innerHTML = `<option value="ALL">Dhammaan Gobolada / MM</option>` +
+                    zones.map(z => `<option value="${escapeHtml(z)}">${escapeHtml(z)}</option>`).join("");
+                if (prev) purgeZoneSelect.value = prev;
+                handlePurgeZoneChange();
+            }
+        }
+
+        window.handleRegZoneChange = () => {
+            const zoneSel = document.getElementById('regZoneSelect');
+            const newZoneWrap = document.getElementById('newZoneInputWrapper');
+            const woredaSel = document.getElementById('regWoredaSelect');
+            if (!zoneSel || !woredaSel) return;
+
+            const isNew = zoneSel.value === '__NEW_ZONE__';
+            newZoneWrap.classList.toggle('hidden', !isNew);
+            if (isNew) {
+                document.getElementById('regNewZoneInput').required = true;
+            } else {
+                document.getElementById('regNewZoneInput').required = false;
+            }
+
+            const activeZone = isNew ? "" : zoneSel.value;
+            const woredas = activeZone && regionHierarchy[activeZone]
+                ? Object.keys(regionHierarchy[activeZone]).sort()
+                : [];
+
+            woredaSel.innerHTML = `<option value="">-- Dooro Woreda (Degmo) --</option>` +
+                woredas.map(w => `<option value="${escapeHtml(w)}">${escapeHtml(w)}</option>`).join("") +
+                `<option value="__NEW_WOREDA__">+ Abuur Woreda (Degmo) Cusub...</option>`;
+
+            handleRegWoredaChange();
+        };
+
+        window.handleRegWoredaChange = () => {
+            const zoneSel = document.getElementById('regZoneSelect');
+            const woredaSel = document.getElementById('regWoredaSelect');
+            const newWoredaWrap = document.getElementById('newWoredaInputWrapper');
+            const kebeleSel = document.getElementById('regKebeleSelect');
+            if (!woredaSel || !kebeleSel) return;
+
+            const isNewWoreda = woredaSel.value === '__NEW_WOREDA__';
+            newWoredaWrap.classList.toggle('hidden', !isNewWoreda);
+            document.getElementById('regNewWoredaInput').required = isNewWoreda;
+
+            const activeZone = zoneSel.value === '__NEW_ZONE__' ? "" : zoneSel.value;
+            const activeWoreda = isNewWoreda ? "" : woredaSel.value;
+            const kebeles = (activeZone && activeWoreda && regionHierarchy[activeZone] && regionHierarchy[activeZone][activeWoreda])
+                ? regionHierarchy[activeZone][activeWoreda].slice().sort()
+                : [];
+
+            kebeleSel.innerHTML = `<option value="">-- Dooro Qabale (Kebele) --</option>` +
+                kebeles.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join("") +
+                `<option value="__NEW_KEBELE__">+ Abuur Qabale (Kebele) Cusub...</option>`;
+
+            handleRegKebeleChange();
+        };
+
+        window.handleRegKebeleChange = () => {
+            const kebeleSel = document.getElementById('regKebeleSelect');
+            const newKebeleWrap = document.getElementById('newKebeleInputWrapper');
+            if (!kebeleSel || !newKebeleWrap) return;
+
+            const isNewKebele = kebeleSel.value === '__NEW_KEBELE__';
+            newKebeleWrap.classList.toggle('hidden', !isNewKebele);
+            document.getElementById('regNewKebeleInput').required = isNewKebele;
+            syncStationNameFromKebele();
+        };
+
+        window.syncStationNameFromKebele = () => {
+            const kebeleSel = document.getElementById('regKebeleSelect');
+            const newKebeleInput = document.getElementById('regNewKebeleInput');
+            const kebeleNumInput = document.getElementById('regKebeleNumberInput');
+            const stationCodeInput = document.getElementById('stationCodeInput');
+            if (!kebeleSel || !stationCodeInput) return;
+
+            const kebeleName = kebeleSel.value === '__NEW_KEBELE__'
+                ? (newKebeleInput ? newKebeleInput.value.trim() : '')
+                : kebeleSel.value.trim();
+            const kebeleNum = kebeleNumInput ? kebeleNumInput.value.trim() : '';
+
+            if (kebeleName && kebeleNum) {
+                stationCodeInput.value = `${kebeleName} #${kebeleNum}`;
+            } else if (kebeleName) {
+                stationCodeInput.value = kebeleName;
+            }
+        };
+
+        window.handleReportZoneChange = () => {
+            const zoneVal = document.getElementById('reportZoneFilter').value;
+            const woredaSel = document.getElementById('reportWoredaFilter');
+            if (!woredaSel) return;
+
+            const woredas = (zoneVal && zoneVal !== 'ALL' && regionHierarchy[zoneVal])
+                ? Object.keys(regionHierarchy[zoneVal]).sort()
+                : Object.values(regionHierarchy).reduce((acc, obj) => acc.concat(Object.keys(obj)), [])
+                    .filter((v, i, a) => a.indexOf(v) === i).sort();
+
+            woredaSel.innerHTML = `<option value="ALL">Dhammaan Woredooyinka</option>` +
+                woredas.map(w => `<option value="${escapeHtml(w)}">${escapeHtml(w)}</option>`).join("");
+            handleReportWoredaChange();
+        };
+
+        window.handleReportWoredaChange = () => {
+            const zoneVal = document.getElementById('reportZoneFilter').value;
+            const woredaVal = document.getElementById('reportWoredaFilter').value;
+            const kebeleSel = document.getElementById('reportKebeleFilter');
+            if (!kebeleSel) return;
+
+            let kebeles = [];
+            if (zoneVal && zoneVal !== 'ALL' && woredaVal && woredaVal !== 'ALL') {
+                kebeles = (regionHierarchy[zoneVal] && regionHierarchy[zoneVal][woredaVal]) || [];
+            } else if (woredaVal && woredaVal !== 'ALL') {
+                Object.keys(regionHierarchy).forEach((z) => {
+                    if (regionHierarchy[z][woredaVal]) kebeles = kebeles.concat(regionHierarchy[z][woredaVal]);
+                });
+            } else if (zoneVal && zoneVal !== 'ALL') {
+                Object.values(regionHierarchy[zoneVal] || {}).forEach((arr) => {
+                    kebeles = kebeles.concat(arr);
+                });
+            } else {
+                Object.values(regionHierarchy).forEach((wMap) => {
+                    Object.values(wMap).forEach((arr) => {
+                        kebeles = kebeles.concat(arr);
+                    });
+                });
+            }
+
+            kebeles = kebeles.filter((v, i, a) => a.indexOf(v) === i).sort();
+            kebeleSel.innerHTML = `<option value="ALL">Dhammaan Qabalooyinka</option>` +
+                kebeles.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join("");
+            generateMonthlySuspectReport();
+        };
+
+        window.handlePurgeZoneChange = () => {
+            const zoneVal = document.getElementById('purgeZoneSelect').value;
+            const woredaSel = document.getElementById('purgeWoredaSelect');
+            if (!woredaSel) return;
+
+            const woredas = (zoneVal && zoneVal !== 'ALL' && regionHierarchy[zoneVal])
+                ? Object.keys(regionHierarchy[zoneVal]).sort()
+                : Object.values(regionHierarchy).reduce((acc, obj) => acc.concat(Object.keys(obj)), [])
+                    .filter((v, i, a) => a.indexOf(v) === i).sort();
+
+            woredaSel.innerHTML = `<option value="ALL">Dhammaan Woredooyinka</option>` +
+                woredas.map(w => `<option value="${escapeHtml(w)}">${escapeHtml(w)}</option>`).join("");
+            updatePurgePreviewCount();
+        };
 
         function resetSuspectImage() {
             suspectImageBase64 = '';
@@ -359,6 +579,9 @@
                     fingerprintTemplate: fingerprintTemplate || "",
                     suspectName: suspectName || "Lama yaqaan",
                     kebeleid: currentKebeleId,
+                    zoneOrCouncil: currentStationMeta.zoneOrCouncil || "",
+                    woreda: currentStationMeta.woreda || "",
+                    kebele: currentStationMeta.kebele || "",
                     requestedByEmail: currentUserEmail || "",
                     status: "pending",
                     createdAt: serverTimestamp()
@@ -410,6 +633,7 @@
 
             const itemsHtml = olderCases.map((c, idx) => {
                 const visitNum = olderCases.length - idx;
+                const locationLabel = [c.zoneOrCouncil, c.woreda, c.kebele, c.kebeleid].filter(Boolean).join(" / ");
                 const fullInfoBlock = isApproved
                     ? `
                         <div class="mt-1.5 p-2 rounded bg-emerald-50/80 border border-emerald-200 text-slate-800 space-y-1">
@@ -421,7 +645,7 @@
                     `
                     : `
                         <p class="mt-1 text-slate-500 italic">
-                            Tixraac kooban (Suggestion): Kiis hore oo ka dhacay saldhigga <strong>${escapeHtml(c.kebeleid || 'N/A')}</strong> (${escapeHtml(c.date || 'Taariikh la’aan')}) — Xaaladda: <strong>${escapeHtml(c.status || 'Furan / Socda')}</strong>. Guji "Request Full Information" si Super Admin kuu ogolaado faahfaahinta buuxda.
+                            Tixraac kooban (Suggestion): Kiis hore oo ka dhacay <strong>${escapeHtml(locationLabel || 'N/A')}</strong> (${escapeHtml(c.date || 'Taariikh la’aan')}) — Xaaladda: <strong>${escapeHtml(c.status || 'Furan / Socda')}</strong>. Guji "Request Full Information" si Super Admin kuu ogolaado faahfaahinta buuxda.
                         </p>
                     `;
 
@@ -429,7 +653,7 @@
                     <div class="p-2.5 rounded-lg bg-white border border-slate-200 text-xs">
                         <div class="flex flex-wrap items-center justify-between gap-1 font-bold text-slate-800">
                             <span>Tixraac Kiis Hore #${visitNum} (Suggestion)</span>
-                            <span class="text-[11px] text-slate-500">${escapeHtml(c.kebeleid || '')} · ${escapeHtml(c.date || '')}</span>
+                            <span class="text-[11px] text-slate-500">${escapeHtml(locationLabel || '')} · ${escapeHtml(c.date || '')}</span>
                         </div>
                         ${fullInfoBlock}
                     </div>
@@ -589,15 +813,27 @@
                         currentUserRole = data.role || 'station_user';
                         if (data.role === 'super_admin') {
                             adminDashboard.classList.remove('hidden');
-                            document.getElementById('reportStationFilterWrapper').classList.remove('hidden');
+                            document.getElementById('reportAdminFiltersWrapper').classList.remove('hidden');
+                            document.getElementById('superAdminPurgeSection').classList.remove('hidden');
+                            await loadRegionHierarchy(db);
                             await loadSuperAdminFiles(db);
                             loadSuperAdminInfoRequests(db);
                             generateMonthlySuspectReport();
+                            updatePurgePreviewCount();
                         } else {
                             stationDashboard.classList.remove('hidden');
-                            document.getElementById('reportStationFilterWrapper').classList.add('hidden');
+                            document.getElementById('reportAdminFiltersWrapper').classList.add('hidden');
+                            document.getElementById('superAdminPurgeSection').classList.add('hidden');
                             currentKebeleId = data.kebeleId || data.kebeleid || 'KB-00';
+                            currentStationMeta = {
+                                kebeleid: currentKebeleId,
+                                zoneOrCouncil: data.zoneOrCouncil || '',
+                                woreda: data.woreda || '',
+                                kebele: data.kebele || ''
+                            };
+                            const hierarchyLabel = [currentStationMeta.zoneOrCouncil, currentStationMeta.woreda, currentStationMeta.kebele].filter(Boolean).join(" › ");
                             document.getElementById('stationCodeDisplay').textContent = `Xarunta: ${currentKebeleId}`;
+                            document.getElementById('stationHierarchySubtext').textContent = hierarchyLabel || "Gobol / Degmo / Qabale";
                             setAutomaticDate();
                             await refreshUserInfoRequests(currentKebeleId);
                             await loadStationCases(db, currentKebeleId);
@@ -616,6 +852,7 @@
                 stationDashboard.classList.add('hidden');
                 adminDashboard.classList.add('hidden');
                 document.getElementById('monthlyReportSection').classList.add('hidden');
+                document.getElementById('superAdminPurgeSection').classList.add('hidden');
                 authHeader.classList.add('hidden');
             }
         });
@@ -649,7 +886,7 @@
             await signOut(auth);
         });
 
-        async function saveOrUpdateCriminalBiodata({ fingerprintTemplate, fullName, phone, photoBase64, station }) {
+        async function saveOrUpdateCriminalBiodata({ fingerprintTemplate, fullName, phone, photoBase64, station, zoneOrCouncil, woreda, kebele }) {
             const counterRef = doc(db, "metadata", "criminal_counter");
             const existingQuery = query(collection(db, "criminals"), where("fingerprintTemplate", "==", fingerprintTemplate));
             const existingSnap = await getDocs(existingQuery);
@@ -661,6 +898,10 @@
                 const updatedCount = previousCount + 1;
                 const stationsSet = new Set(Array.isArray(prevData.stations) ? prevData.stations : []);
                 if (station) stationsSet.add(station);
+                const woredasSet = new Set(Array.isArray(prevData.woredas) ? prevData.woredas : []);
+                if (woreda) woredasSet.add(woreda);
+                const zonesSet = new Set(Array.isArray(prevData.zones) ? prevData.zones : []);
+                if (zoneOrCouncil) zonesSet.add(zoneOrCouncil);
 
                 const updatedBiodata = {
                     fullName: fullName || prevData.fullName || "Lama yaqaan",
@@ -668,7 +909,11 @@
                     photoBase64: photoBase64 || prevData.photoBase64 || "",
                     caseCount: updatedCount,
                     stations: Array.from(stationsSet),
+                    woredas: Array.from(woredasSet),
+                    zones: Array.from(zonesSet),
                     lastStation: station,
+                    lastWoreda: woreda || prevData.lastWoreda || "",
+                    lastZone: zoneOrCouncil || prevData.lastZone || "",
                     lastSeenDate: new Date().toISOString(),
                     updatedAt: serverTimestamp()
                 };
@@ -696,8 +941,14 @@
                     photoBase64: photoBase64 || "",
                     caseCount: 1,
                     stations: station ? [station] : [],
+                    woredas: woreda ? [woreda] : [],
+                    zones: zoneOrCouncil ? [zoneOrCouncil] : [],
                     firstStation: station,
                     lastStation: station,
+                    firstWoreda: woreda || "",
+                    lastWoreda: woreda || "",
+                    firstZone: zoneOrCouncil || "",
+                    lastZone: zoneOrCouncil || "",
                     createdAt: serverTimestamp(),
                     updatedAt: serverTimestamp()
                 });
@@ -733,11 +984,17 @@
                     fullName: suspectNameVal,
                     phone: suspectPhoneVal,
                     photoBase64: effectivePhoto,
-                    station: currentKebeleId
+                    station: currentKebeleId,
+                    zoneOrCouncil: currentStationMeta.zoneOrCouncil,
+                    woreda: currentStationMeta.woreda,
+                    kebele: currentStationMeta.kebele
                 });
 
                 const recordData = {
                     kebeleid: currentKebeleId,
+                    zoneOrCouncil: currentStationMeta.zoneOrCouncil || "",
+                    woreda: currentStationMeta.woreda || "",
+                    kebele: currentStationMeta.kebele || "",
                     date: document.getElementById('obDate').value,
                     complainantName: document.getElementById('complainantName').value.trim(),
                     complainantPhone: document.getElementById('complainantPhone').value.trim(),
@@ -815,6 +1072,7 @@
                 alert("Kiiska si guul leh ayaa loo tirtiray!");
                 await loadSuperAdminFiles(db);
                 generateMonthlySuspectReport();
+                updatePurgePreviewCount();
             } catch (err) {
                 alert("Cilad ayaa dhacday tirtiridda kiiska: " + err.message);
                 btnElement.disabled = false;
@@ -931,9 +1189,34 @@
                 createStationError.classList.add('hidden');
                 createStationSuccess.classList.add('hidden');
 
-                const email = document.getElementById('stationEmail').value;
+                const zoneSel = document.getElementById('regZoneSelect');
+                const woredaSel = document.getElementById('regWoredaSelect');
+                const kebeleSel = document.getElementById('regKebeleSelect');
+
+                const zoneOrCouncil = zoneSel.value === '__NEW_ZONE__'
+                    ? document.getElementById('regNewZoneInput').value.trim()
+                    : zoneSel.value.trim();
+                const woreda = woredaSel.value === '__NEW_WOREDA__'
+                    ? document.getElementById('regNewWoredaInput').value.trim()
+                    : woredaSel.value.trim();
+                const kebele = kebeleSel.value === '__NEW_KEBELE__'
+                    ? document.getElementById('regNewKebeleInput').value.trim()
+                    : kebeleSel.value.trim();
+                const kebeleNumber = document.getElementById('regKebeleNumberInput').value.trim();
+
+                const email = document.getElementById('stationEmail').value.trim();
                 const password = document.getElementById('stationPassword').value;
-                const kebeleId = document.getElementById('stationCodeInput').value;
+                let kebeleId = document.getElementById('stationCodeInput').value.trim();
+
+                if (!zoneOrCouncil || !woreda || !kebele) {
+                    createStationError.textContent = "Fadlan dooro ama geli Gobol/MM, Woreda, iyo Qabale.";
+                    createStationError.classList.remove('hidden');
+                    return;
+                }
+
+                if (!kebeleId) {
+                    kebeleId = kebeleNumber ? `${kebele} #${kebeleNumber}` : kebele;
+                }
 
                 try {
                     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
@@ -942,13 +1225,31 @@
                     await setDoc(doc(db, "users", uid), {
                         email: email,
                         role: "station_user",
-                        kebeleid: kebeleId
+                        kebeleid: kebeleId,
+                        zoneOrCouncil: zoneOrCouncil,
+                        woreda: woreda,
+                        kebele: kebele,
+                        kebeleNumber: kebeleNumber || ""
                     });
 
-                    createStationSuccess.textContent = `Akoonka saldhigga ${kebeleId} si guul leh ayaa loo abuuray!`;
+                    await addDoc(collection(db, "admin_regions"), {
+                        zoneOrCouncil: zoneOrCouncil,
+                        woreda: woreda,
+                        kebele: kebele,
+                        kebeleNumber: kebeleNumber || "",
+                        stationName: kebeleId,
+                        createdAt: serverTimestamp()
+                    });
+
+                    ensureHierarchyNode(zoneOrCouncil, woreda, kebele);
+                    populateZoneSelects();
+
+                    createStationSuccess.textContent = `Saldhigga "${kebeleId}" (${zoneOrCouncil} › ${woreda} › ${kebele}) si guul leh ayaa loo diiwaan geliyay!`;
                     createStationSuccess.classList.remove('hidden');
                     createStationForm.reset();
-                    loadSuperAdminFiles(db);
+                    handleRegZoneChange();
+                    await loadSuperAdminFiles(db);
+                    generateMonthlySuspectReport();
                 } catch (err) {
                     createStationError.textContent = "Cilad: " + err.message;
                     createStationError.classList.remove('hidden');
@@ -1003,13 +1304,15 @@
                             ? `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-red-100 text-red-800">La Diiday (Declined)</span>`
                             : `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-amber-100 text-amber-800">Cusub / Sugaya (Pending)</span>`;
 
+                    const scopeText = [req.zoneOrCouncil, req.woreda, req.kebele, req.kebeleid].filter(Boolean).join(" › ");
+
                     const card = document.createElement('div');
                     card.className = "p-4 rounded-xl border border-slate-200 bg-white shadow-xs space-y-2 text-sm";
                     card.innerHTML = `
                         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
                             <div>
                                 <p class="font-bold text-slate-900">Eedaysane: ${escapeHtml(req.suspectName || 'Lama yaqaan')} ${req.criminalId ? `(${escapeHtml(req.criminalId)})` : ''}</p>
-                                <p class="text-xs text-slate-500">Saldhigga Codsaday: <strong>${escapeHtml(req.kebeleid || 'N/A')}</strong> · Isticmaalaha: ${escapeHtml(req.requestedByEmail || 'N/A')}</p>
+                                <p class="text-xs text-slate-500">Saldhigga Codsaday: <strong>${escapeHtml(scopeText || req.kebeleid || 'N/A')}</strong> · Isticmaalaha: ${escapeHtml(req.requestedByEmail || 'N/A')}</p>
                             </div>
                             ${statusBadge}
                         </div>
@@ -1049,28 +1352,18 @@
                     const data = { id: docSnap.id, ...docSnap.data() };
                     allAdminCases.push(data);
                     allCasesMap[data.id] = data;
-                    const kebele = data.kebeleid || data.kebeleId || 'Lama Aqoonsan';
-                    if (!kebeleMap[kebele]) {
-                        kebeleMap[kebele] = [];
+                    ensureHierarchyNode(data.zoneOrCouncil, data.woreda, data.kebele);
+                    const groupLabel = [data.zoneOrCouncil, data.woreda, data.kebele, data.kebeleid || data.kebeleId].filter(Boolean).join(" › ") || 'Lama Aqoonsan';
+                    if (!kebeleMap[groupLabel]) {
+                        kebeleMap[groupLabel] = [];
                     }
-                    kebeleMap[kebele].push(data);
+                    kebeleMap[groupLabel].push(data);
                 });
 
-                const stationSelect = document.getElementById('reportStationFilter');
-                if (stationSelect) {
-                    const currentVal = stationSelect.value;
-                    stationSelect.innerHTML = `<option value="ALL">Dhammaan Saldhigyada (All Stations)</option>`;
-                    Object.keys(kebeleMap).sort().forEach((k) => {
-                        const opt = document.createElement('option');
-                        opt.value = k;
-                        opt.textContent = k;
-                        stationSelect.appendChild(opt);
-                    });
-                    if (currentVal) stationSelect.value = currentVal;
-                }
+                populateZoneSelects();
 
-                Object.keys(kebeleMap).forEach((kebele) => {
-                    const cases = kebeleMap[kebele];
+                Object.keys(kebeleMap).sort().forEach((groupLabel) => {
+                    const cases = kebeleMap[groupLabel];
                     const fileBox = document.createElement('div');
                     fileBox.className = "border border-slate-200 rounded-xl bg-slate-50 shadow-sm overflow-hidden";
 
@@ -1106,8 +1399,8 @@
 
                     fileBox.innerHTML = `
                         <button onclick="this.nextElementSibling.classList.toggle('hidden')" class="w-full px-4 py-3 bg-blue-50 hover:bg-blue-100 flex justify-between items-center font-bold text-slate-900 text-left transition">
-                            <span class="flex items-center space-x-2">
-                                <span>📁 Faylka Saldhigga: <strong class="text-blue-600">${escapeHtml(kebele)}</strong></span>
+                            <span class="flex items-center space-x-2 flex-wrap gap-1">
+                                <span>📁 Faylka: <strong class="text-blue-600">${escapeHtml(groupLabel)}</strong></span>
                                 <span class="bg-blue-100 text-blue-800 text-xs px-2 py-0.5 rounded-full">${cases.length} Kiis</span>
                             </span>
                             <span class="text-xs text-slate-500">Gujis si aad u furto / u xirto ▼</span>
@@ -1122,11 +1415,20 @@
             }
         }
 
-        // MONTHLY PRINTABLE SUSPECTS REPORT (ORDERLY TABLE + PRINT + CSV)
+        function getDateOnlyPart(dateStr) {
+            if (!dateStr) return "";
+            return String(dateStr).slice(0, 10); // YYYY-MM-DD
+        }
+
+        // MONTHLY / PERIOD PRINTABLE SUSPECTS REPORT (WITH ZONE, WOREDA, KEBELE & DATE RANGE)
         window.generateMonthlySuspectReport = () => {
             const reportSection = document.getElementById('monthlyReportSection');
             const monthVal = document.getElementById('reportMonthInput').value; // YYYY-MM
-            const stationVal = document.getElementById('reportStationFilter').value || 'ALL';
+            const fromDate = document.getElementById('reportFromDateInput').value; // YYYY-MM-DD
+            const toDate = document.getElementById('reportToDateInput').value; // YYYY-MM-DD
+            const zoneVal = (document.getElementById('reportZoneFilter') && document.getElementById('reportZoneFilter').value) || 'ALL';
+            const woredaVal = (document.getElementById('reportWoredaFilter') && document.getElementById('reportWoredaFilter').value) || 'ALL';
+            const kebeleVal = (document.getElementById('reportKebeleFilter') && document.getElementById('reportKebeleFilter').value) || 'ALL';
             const sortVal = document.getElementById('reportSortOrder').value || 'date_asc';
             const tbody = document.getElementById('monthlyReportTableBody');
             const headerMeta = document.getElementById('printReportHeaderMeta');
@@ -1136,12 +1438,24 @@
 
             const sourceCases = currentUserRole === 'super_admin' ? allAdminCases : allStationCases;
             let filtered = sourceCases.filter((item) => {
-                const matchMonth = monthVal ? (item.date && item.date.startsWith(monthVal)) : true;
-                const itemStation = item.kebeleid || item.kebeleId || '';
-                const matchStation = (currentUserRole === 'super_admin' && stationVal !== 'ALL')
-                    ? itemStation === stationVal
-                    : true;
-                return matchMonth && matchStation;
+                const dayPart = getDateOnlyPart(item.date);
+                let matchPeriod = true;
+                if (fromDate || toDate) {
+                    if (!dayPart) return false;
+                    if (fromDate && dayPart < fromDate) matchPeriod = false;
+                    if (toDate && dayPart > toDate) matchPeriod = false;
+                } else if (monthVal) {
+                    matchPeriod = Boolean(item.date && item.date.startsWith(monthVal));
+                }
+
+                if (currentUserRole !== 'super_admin') {
+                    return matchPeriod;
+                }
+
+                const matchZone = zoneVal === 'ALL' || (item.zoneOrCouncil || '') === zoneVal;
+                const matchWoreda = woredaVal === 'ALL' || (item.woreda || '') === woredaVal;
+                const matchKebele = kebeleVal === 'ALL' || (item.kebele || '') === kebeleVal || (item.kebeleid || '') === kebeleVal;
+                return matchPeriod && matchZone && matchWoreda && matchKebele;
             });
 
             if (sortVal === 'date_asc') {
@@ -1154,18 +1468,26 @@
 
             currentFilteredReportRows = filtered;
 
-            const stationScopeText = currentUserRole === 'super_admin'
-                ? (stationVal === 'ALL' ? 'Dhammaan Saldhigyada' : `Saldhigga: ${stationVal}`)
+            const periodLabel = (fromDate || toDate)
+                ? `Muddada: ${fromDate || 'Bilowga'} ilaa ${toDate || 'Dhammaadka'}`
+                : `Bisha: ${monthVal || 'Dhammaan'}`;
+
+            const scopeLabel = currentUserRole === 'super_admin'
+                ? [
+                    zoneVal !== 'ALL' ? `Gobol/MM: ${zoneVal}` : 'Gobol/MM: Dhammaan',
+                    woredaVal !== 'ALL' ? `Woreda: ${woredaVal}` : 'Woreda: Dhammaan',
+                    kebeleVal !== 'ALL' ? `Qabale: ${kebeleVal}` : 'Qabale: Dhammaan'
+                ].join(" | ")
                 : `Saldhigga: ${currentKebeleId}`;
 
-            headerMeta.textContent = `Bisha Warbixinta: ${monthVal || 'Dhammaan'} | ${stationScopeText} | La Soo Saaray: ${new Date().toLocaleDateString()}`;
-            countSummary.textContent = `Wadarta Eedaysanayaasha La Diiwaan Geliyay: ${filtered.length}`;
+            headerMeta.textContent = `${periodLabel} | ${scopeLabel} | La Soo Saaray: ${new Date().toLocaleDateString()}`;
+            countSummary.textContent = `Wadarta Eedaysanayaasha: ${filtered.length}`;
 
             if (filtered.length === 0) {
                 tbody.innerHTML = `
                     <tr>
                         <td colspan="9" class="py-6 text-center text-slate-500 text-sm">
-                            Ma jiraan eedaysanayaal la diiwaan geliyay bisha la doortay (${escapeHtml(monthVal || 'N/A')}).
+                            Ma jiraan eedaysanayaal u dhigma xulashadaada (${escapeHtml(periodLabel)}).
                         </td>
                     </tr>
                 `;
@@ -1180,6 +1502,7 @@
                 const photoCell = item.suspectImage
                     ? `<img src="${item.suspectImage}" alt="Sawir" class="w-10 h-10 object-cover rounded border border-slate-300 mx-auto">`
                     : `<span class="text-slate-400 text-[11px]">Sawir la'aan</span>`;
+                const stationAndLoc = [item.woreda, item.kebele, item.kebeleid || item.kebeleId].filter(Boolean).join(" / ") || 'N/A';
 
                 return `
                     <tr class="hover:bg-slate-50 border-b border-slate-200 text-xs">
@@ -1188,7 +1511,7 @@
                         <td class="py-2 px-2.5 text-center">${photoCell}</td>
                         <td class="py-2 px-2.5 font-bold text-slate-900">${escapeHtml(item.suspectName || 'Lama yaqaan')}</td>
                         <td class="py-2 px-2.5 text-slate-700">${escapeHtml(item.suspectPhone || 'Lama hayo')}</td>
-                        <td class="py-2 px-2.5 font-semibold text-slate-700">${escapeHtml(item.kebeleid || item.kebeleId || 'N/A')}</td>
+                        <td class="py-2 px-2.5 font-semibold text-slate-700">${escapeHtml(stationAndLoc)}</td>
                         <td class="py-2 px-2.5 text-slate-700">${escapeHtml((item.date || '').replace('T', ' '))}</td>
                         <td class="py-2 px-2.5 font-semibold ${item.isRepeatOffender ? 'text-red-700' : 'text-slate-700'}">${visitText}</td>
                         <td class="py-2 px-2.5 text-slate-800">${escapeHtml(item.status || 'Furan / Socda')}</td>
@@ -1197,21 +1520,34 @@
             }).join('');
         };
 
+        window.clearPeriodRangeDates = () => {
+            document.getElementById('reportFromDateInput').value = '';
+            document.getElementById('reportToDateInput').value = '';
+            generateMonthlySuspectReport();
+        };
+
         window.printMonthlySuspectReport = () => {
             window.print();
         };
 
         window.exportMonthlySuspectsCSV = () => {
             if (!currentFilteredReportRows || currentFilteredReportRows.length === 0) {
-                alert("Ma jiraan xog la soo dejiyo bisha la doortay.");
+                alert("Ma jiraan xog la soo dejiyo xulashadaada.");
                 return;
             }
-            const monthVal = document.getElementById('reportMonthInput').value || 'all';
+            const monthVal = document.getElementById('reportMonthInput').value || 'period';
+            const fromDate = document.getElementById('reportFromDateInput').value;
+            const toDate = document.getElementById('reportToDateInput').value;
+            const fileSuffix = (fromDate || toDate) ? `${fromDate || 'start'}_to_${toDate || 'end'}` : monthVal;
+
             const headers = [
                 "No",
                 "Criminal_ID",
                 "Magaca_Eedaysanaha",
                 "Telefoonka_Eedaysanaha",
+                "Gobol_MM",
+                "Woreda",
+                "Qabale",
                 "Saldhigga",
                 "Taariikhda",
                 "Tirada_Soo_Noqoshada",
@@ -1230,6 +1566,9 @@
                     item.criminalId || "",
                     item.suspectName || "",
                     item.suspectPhone || "",
+                    item.zoneOrCouncil || "",
+                    item.woreda || "",
+                    item.kebele || "",
                     item.kebeleid || item.kebeleId || "",
                     (item.date || "").replace("T", " "),
                     visitText,
@@ -1244,11 +1583,112 @@
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
-            link.download = `Eedaysanayaasha_Bisha_${monthVal}.csv`;
+            link.download = `Xogta_Eedaysanayaasha_${fileSuffix}.csv`;
             document.body.appendChild(link);
             link.click();
             document.body.removeChild(link);
             URL.revokeObjectURL(url);
+        };
+
+        // BOTTOM SUPER ADMIN PURGE / ARCHIVE CLEANUP FOR SPECIFIC PERIOD & SCOPE
+        function getMatchingPurgeCases() {
+            const fromVal = document.getElementById('purgeFromDate').value;
+            const toVal = document.getElementById('purgeToDate').value;
+            const zoneVal = document.getElementById('purgeZoneSelect').value || 'ALL';
+            const woredaVal = document.getElementById('purgeWoredaSelect').value || 'ALL';
+
+            if (!fromVal && !toVal) return [];
+
+            return allAdminCases.filter((item) => {
+                const dayPart = getDateOnlyPart(item.date);
+                if (!dayPart) return false;
+                if (fromVal && dayPart < fromVal) return false;
+                if (toVal && dayPart > toVal) return false;
+                if (zoneVal !== 'ALL' && (item.zoneOrCouncil || '') !== zoneVal) return false;
+                if (woredaVal !== 'ALL' && (item.woreda || '') !== woredaVal) return false;
+                return true;
+            });
+        }
+
+        window.updatePurgePreviewCount = () => {
+            purgeArmedKey = null;
+            const btn = document.getElementById('purgePeriodBtn');
+            const previewEl = document.getElementById('purgePreviewText');
+            if (!previewEl) return;
+
+            const fromVal = document.getElementById('purgeFromDate').value;
+            const toVal = document.getElementById('purgeToDate').value;
+            const matches = getMatchingPurgeCases();
+
+            if (!fromVal && !toVal) {
+                previewEl.textContent = "Fadlan dooro taariikhda bilowga (From) iyo/ama dhammaadka (To) si aad u aragto tirada diiwaanada la tirtirayo.";
+                previewEl.className = "text-xs text-slate-600 font-medium";
+            } else {
+                previewEl.textContent = `Waxaa la helay ${matches.length} kiis oo u dhigma muddada (${fromVal || 'Bilowga'} ilaa ${toVal || 'Dhammaadka'}). Hubi inaad horay u soo dejisatay (Download/Print) ka hor tirtiridda.`;
+                previewEl.className = matches.length > 0 ? "text-xs text-red-700 font-bold" : "text-xs text-slate-600 font-medium";
+            }
+
+            if (btn) {
+                btn.textContent = "🗑️ Tirtir Xogta Muddada La Doortay";
+                btn.classList.remove("bg-amber-700", "hover:bg-amber-800");
+                btn.classList.add("bg-red-700", "hover:bg-red-800");
+            }
+        };
+
+        window.executePeriodPurge = async () => {
+            const matches = getMatchingPurgeCases();
+            const confirmedBackup = document.getElementById('purgeBackupConfirmCheckbox').checked;
+            const btn = document.getElementById('purgePeriodBtn');
+
+            if (matches.length === 0) {
+                alert("Ma jiraan diiwaan kiis ah oo u dhigma muddada iyo goobta aad dooratay.");
+                return;
+            }
+            if (!confirmedBackup) {
+                alert("Fadlan marka hore calaamadee sanduuqa xaqiijinta (in la soo dejiyay / backup la sameeyay).");
+                return;
+            }
+
+            const purgeKey = `${document.getElementById('purgeFromDate').value}|${document.getElementById('purgeToDate').value}|${document.getElementById('purgeZoneSelect').value}|${document.getElementById('purgeWoredaSelect').value}|${matches.length}`;
+
+            if (purgeArmedKey !== purgeKey) {
+                purgeArmedKey = purgeKey;
+                btn.textContent = `Ma hubtaa? Guji mar kale si loo tirtiro ${matches.length} kiis`;
+                btn.classList.remove("bg-red-700", "hover:bg-red-800");
+                btn.classList.add("bg-amber-700", "hover:bg-amber-800");
+                setTimeout(() => {
+                    if (purgeArmedKey === purgeKey) {
+                        purgeArmedKey = null;
+                        btn.textContent = "🗑️ Tirtir Xogta Muddada La Doortay";
+                        btn.classList.remove("bg-amber-700", "hover:bg-amber-800");
+                        btn.classList.add("bg-red-700", "hover:bg-red-800");
+                    }
+                }, 5000);
+                return;
+            }
+
+            purgeArmedKey = null;
+            btn.disabled = true;
+            btn.textContent = "Waa la tirtirayaa...";
+
+            try {
+                for (const item of matches) {
+                    await deleteDoc(doc(db, "occurrence_books", item.id));
+                    delete allCasesMap[item.id];
+                }
+                document.getElementById('purgeBackupConfirmCheckbox').checked = false;
+                alert(`Si guul leh ayaa loo tirtiray ${matches.length} kiis oo ka tirsanaa muddada la doortay.`);
+                await loadSuperAdminFiles(db);
+                generateMonthlySuspectReport();
+                updatePurgePreviewCount();
+            } catch (err) {
+                alert("Cilad ayaa dhacday tirtiridda xogta: " + err.message);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = "🗑️ Tirtir Xogta Muddada La Doortay";
+                btn.classList.remove("bg-amber-700", "hover:bg-amber-800");
+                btn.classList.add("bg-red-700", "hover:bg-red-800");
+            }
         };
     </script>
 </head>
@@ -1374,6 +1814,7 @@
                 <div>
                     <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Xarunta / Qabalaha:</span>
                     <h3 id="stationCodeDisplay" class="text-xl font-bold text-slate-900">Magaca Qabalaha (KB-00)</h3>
+                    <p id="stationHierarchySubtext" class="text-xs text-slate-500 mt-0.5"></p>
                 </div>
                 <span class="bg-emerald-100 text-emerald-800 text-xs font-semibold px-2.5 py-1 rounded-full">Isticmaalaha Qabalaha</span>
             </div>
@@ -1485,15 +1926,54 @@
                     </div>
                 </div>
 
+                <!-- HIERARCHICAL STATION REGISTRATION: ZONE/MM -> WOREDA -> KEBELE -> KEBELE # -->
                 <div class="bg-slate-50 p-4 rounded-xl border border-slate-200">
-                    <h4 class="font-bold text-sm text-slate-800 mb-3">➕ Abuur Akoon Saldhig / Qaballe</h4>
+                    <h4 class="font-bold text-sm text-slate-800 mb-1">➕ Register New Station (Gobol/MM → Woreda → Qabale → Kebele #)</h4>
+                    <p class="text-xs text-slate-500 mb-3">Dooro Gobol/MM, Woreda, iyo Qabale (ama mid cusub abuur haddii uusan liiska ku jirin). Magaca saldhiggu wuxuu qaadanayaa magaca Qabalaha/Lambarka.</p>
+
                     <form id="createStationForm" class="space-y-3">
-                        <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                            <div>
+                                <label for="regZoneSelect" class="block text-xs font-semibold text-slate-700 mb-1">1. Gobol (Zone) ama Council (MM)</label>
+                                <select id="regZoneSelect" onchange="handleRegZoneChange()" required class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
+                                    <option value="">-- Dooro Gobol (Zone) ama MM --</option>
+                                    <option value="__NEW_ZONE__">+ Abuur Gobol / MM Cusub...</option>
+                                </select>
+                                <div id="newZoneInputWrapper" class="hidden mt-2">
+                                    <input type="text" id="regNewZoneInput" placeholder="Gali magaca Gobolka ama MM cusub..." class="w-full px-3 py-2 border border-blue-300 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
+                                </div>
+                            </div>
+
+                            <div>
+                                <label for="regWoredaSelect" class="block text-xs font-semibold text-slate-700 mb-1">2. Woreda (Degmo)</label>
+                                <select id="regWoredaSelect" onchange="handleRegWoredaChange()" required class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
+                                    <option value="">-- Dooro Woreda (Degmo) --</option>
+                                    <option value="__NEW_WOREDA__">+ Abuur Woreda (Degmo) Cusub...</option>
+                                </select>
+                                <div id="newWoredaInputWrapper" class="hidden mt-2">
+                                    <input type="text" id="regNewWoredaInput" placeholder="Gali magaca Woreda cusub..." class="w-full px-3 py-2 border border-blue-300 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
+                                </div>
+                            </div>
+
+                            <div>
+                                <label for="regKebeleSelect" class="block text-xs font-semibold text-slate-700 mb-1">3. Kebele (Qabalaha)</label>
+                                <select id="regKebeleSelect" onchange="handleRegKebeleChange()" required class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
+                                    <option value="">-- Dooro Qabale (Kebele) --</option>
+                                    <option value="__NEW_KEBELE__">+ Abuur Qabale (Kebele) Cusub...</option>
+                                </select>
+                                <div id="newKebeleInputWrapper" class="hidden mt-2">
+                                    <input type="text" id="regNewKebeleInput" oninput="syncStationNameFromKebele()" placeholder="Gali magaca Qabalaha cusub..." class="w-full px-3 py-2 border border-blue-300 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-1 md:grid-cols-4 gap-2">
+                            <input type="text" id="regKebeleNumberInput" oninput="syncStationNameFromKebele()" placeholder="Kebele # (tusaale: 01)" class="px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
+                            <input type="text" id="stationCodeInput" placeholder="Magaca Saldhigga (Qabalaha)" required class="px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
                             <input type="email" id="stationEmail" placeholder="Email-ka Saldhigga" required class="px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
                             <input type="password" id="stationPassword" placeholder="Furaha Sirta ah" required class="px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
-                            <input type="text" id="stationCodeInput" placeholder="Koodka Saldhigga (tusaale: KB-01)" required class="px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none focus:border-[#2563eb]">
                         </div>
-                        <button type="submit" class="bg-[#2563eb] hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm transition">Abuur Akoonka</button>
+                        <button type="submit" class="bg-[#2563eb] hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm transition">Register Station Under Zone & Woreda</button>
                     </form>
                     <div id="createStationError" class="text-red-600 text-xs mt-2 hidden"></div>
                     <div id="createStationSuccess" class="text-emerald-600 text-xs mt-2 hidden"></div>
@@ -1509,12 +1989,12 @@
             </div>
         </div>
 
-        <!-- PRINTABLE MONTHLY SUSPECTS REPORT (SHARED BY STATION & SUPER ADMIN) -->
+        <!-- PRINTABLE / EXPORTABLE SUSPECTS REPORT (WITH ZONE, WOREDA, KEBELE & DATE RANGE) -->
         <section id="monthlyReportSection" class="hidden bg-white p-6 rounded-xl shadow-xs border border-slate-200 space-y-4">
             <div class="no-print flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                 <div>
-                    <h3 class="text-lg font-bold text-slate-900">🖨️ Warbixinta Eedaysanayaasha Bisha (Printable List)</h3>
-                    <p class="text-xs text-slate-500">Dooro bisha si aad u hesho liis nidaamsan oo aad u daabici karto Taliyaha (Commander).</p>
+                    <h3 class="text-lg font-bold text-slate-900">🖨️ Warbixinta Eedaysanayaasha (Print & Export by Zone / Woreda / Date)</h3>
+                    <p class="text-xs text-slate-500">Soo saar liis nidaamsan oo aad u daabici karto Taliyaha ama u kaydsan karto backup ahaan.</p>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">
                     <button type="button" onclick="printMonthlySuspectReport()" class="bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2 rounded-xl text-xs transition">
@@ -1527,24 +2007,54 @@
             </div>
 
             <!-- FILTER CONTROLS (HIDDEN WHEN PRINTING) -->
-            <div class="no-print grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
-                <div>
-                    <label for="reportMonthInput" class="block text-xs font-semibold text-slate-600 mb-1">Dooro Bisha (Month)</label>
-                    <input type="month" id="reportMonthInput" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+            <div class="no-print space-y-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                    <div>
+                        <label for="reportMonthInput" class="block text-xs font-semibold text-slate-600 mb-1">Dooro Bisha (Month)</label>
+                        <input type="month" id="reportMonthInput" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                    </div>
+                    <div>
+                        <label for="reportFromDateInput" class="block text-xs font-semibold text-slate-600 mb-1">Taariikhda Bilowga (From)</label>
+                        <input type="date" id="reportFromDateInput" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                    </div>
+                    <div>
+                        <label for="reportToDateInput" class="block text-xs font-semibold text-slate-600 mb-1">Taariikhda Dhammaadka (To)</label>
+                        <input type="date" id="reportToDateInput" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                    </div>
+                    <div>
+                        <label for="reportSortOrder" class="block text-xs font-semibold text-slate-600 mb-1">Habka Kala Horraynta</label>
+                        <select id="reportSortOrder" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                            <option value="date_asc">Taariikhda (1-aad ilaa Ugu Dambeeyay)</option>
+                            <option value="date_desc">Ugu Cusub (Newest First)</option>
+                            <option value="name_asc">Magaca (A - Z)</option>
+                        </select>
+                    </div>
                 </div>
-                <div id="reportStationFilterWrapper" class="hidden">
-                    <label for="reportStationFilter" class="block text-xs font-semibold text-slate-600 mb-1">Saldhigga (Station)</label>
-                    <select id="reportStationFilter" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
-                        <option value="ALL">Dhammaan Saldhigyada (All Stations)</option>
-                    </select>
-                </div>
-                <div>
-                    <label for="reportSortOrder" class="block text-xs font-semibold text-slate-600 mb-1">Habka Kala Horraynta (Order)</label>
-                    <select id="reportSortOrder" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
-                        <option value="date_asc">Taariikhda (1-aad ilaa Ugu Dambeeyay)</option>
-                        <option value="date_desc">Ugu Cusub (Newest First)</option>
-                        <option value="name_asc">Magaca (A - Z)</option>
-                    </select>
+
+                <div id="reportAdminFiltersWrapper" class="hidden grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200">
+                    <div>
+                        <label for="reportZoneFilter" class="block text-xs font-semibold text-slate-600 mb-1">Gobol (Zone) / MM</label>
+                        <select id="reportZoneFilter" onchange="handleReportZoneChange()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                            <option value="ALL">Dhammaan Gobolada / MM</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="reportWoredaFilter" class="block text-xs font-semibold text-slate-600 mb-1">Woreda (Degmo)</label>
+                        <select id="reportWoredaFilter" onchange="handleReportWoredaChange()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                            <option value="ALL">Dhammaan Woredooyinka</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="reportKebeleFilter" class="block text-xs font-semibold text-slate-600 mb-1">Kebele (Qabalaha)</label>
+                        <select id="reportKebeleFilter" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                            <option value="ALL">Dhammaan Qabalooyinka</option>
+                        </select>
+                    </div>
+                    <div class="flex items-end">
+                        <button type="button" onclick="clearPeriodRangeDates()" class="w-full px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 transition">
+                            Nadiifi Taariikhda (Use Month)
+                        </button>
+                    </div>
                 </div>
             </div>
 
@@ -1570,7 +2080,7 @@
                                 <th class="py-2.5 px-2.5 border-b border-slate-300 text-center">Sawir</th>
                                 <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Magaca Eedaysanaha</th>
                                 <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Telefoonka</th>
-                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Saldhigga</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Woreda / Qabale / Saldhig</th>
                                 <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Taariikhda</th>
                                 <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Diiwaanka</th>
                                 <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Xaaladda</th>
@@ -1585,6 +2095,54 @@
                     <span>Diyaariyey: ________________________</span>
                     <span>Saxiixa & Shaabadda Taliyaha: ________________________</span>
                 </div>
+            </div>
+        </section>
+
+        <!-- BOTTOM SUPER ADMIN ARCHIVE & PERIOD DATA DELETION SECTION -->
+        <section id="superAdminPurgeSection" class="no-print hidden bg-white p-6 rounded-xl shadow-xs border-2 border-red-200 space-y-4">
+            <div class="border-b border-red-100 pb-2">
+                <h3 class="text-lg font-extrabold text-red-900">🧹 Nadiifinta Xogta Muddada La Doortay (Archive & Purge Old Period Data)</h3>
+                <p class="text-xs text-slate-600 mt-0.5">
+                    U isticmaal qaybtan marka aad soo dejisatay (CSV/Print) xogta Woreda ama Gobol u dhigma muddo gaar ah si aad uga yareyso culayska iyo kaydka database-ka.
+                </p>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-red-50/40 p-4 rounded-xl border border-red-200">
+                <div>
+                    <label for="purgeZoneSelect" class="block text-xs font-semibold text-slate-700 mb-1">Gobol (Zone) / MM</label>
+                    <select id="purgeZoneSelect" onchange="handlePurgeZoneChange()" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none">
+                        <option value="ALL">Dhammaan Gobolada / MM</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="purgeWoredaSelect" class="block text-xs font-semibold text-slate-700 mb-1">Woreda (Degmo)</label>
+                    <select id="purgeWoredaSelect" onchange="updatePurgePreviewCount()" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none">
+                        <option value="ALL">Dhammaan Woredooyinka</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="purgeFromDate" class="block text-xs font-semibold text-slate-700 mb-1">Laga Bilaabo (From Date)</label>
+                    <input type="date" id="purgeFromDate" onchange="updatePurgePreviewCount()" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none">
+                </div>
+                <div>
+                    <label for="purgeToDate" class="block text-xs font-semibold text-slate-700 mb-1">Ilaa Taariikhda (To Date)</label>
+                    <input type="date" id="purgeToDate" onchange="updatePurgePreviewCount()" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white outline-none">
+                </div>
+            </div>
+
+            <p id="purgePreviewText" class="text-xs text-slate-600 font-medium">
+                Fadlan dooro taariikhda bilowga (From) iyo/ama dhammaadka (To) si aad u aragto tirada diiwaanada la tirtirayo.
+            </p>
+
+            <label class="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer select-none">
+                <input type="checkbox" id="purgeBackupConfirmCheckbox" class="w-4 h-4 rounded border-slate-300 text-red-600 focus:ring-red-600">
+                <span>Waxaan xaqiijinayaa in xogta muddadan la soo dejiyay (Downloaded / Printed) oo aan loo baahnayn in database-ka ay sii joogto.</span>
+            </label>
+
+            <div class="flex justify-end pt-1">
+                <button type="button" id="purgePeriodBtn" onclick="executePeriodPurge()" class="bg-red-700 hover:bg-red-800 text-white font-bold px-5 py-2.5 rounded-xl text-sm transition shadow-xs">
+                    🗑️ Tirtir Xogta Muddada La Doortay
+                </button>
             </div>
         </section>
 
