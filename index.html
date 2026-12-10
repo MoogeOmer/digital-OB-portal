@@ -38,8 +38,6 @@
         const loginForm = document.getElementById('loginForm');
         const loginError = document.getElementById('loginError');
         const logoutBtn = document.getElementById('logoutBtn');
-        const obCategory = document.getElementById('obCategory');
-        const customCategoryContainer = document.getElementById('customCategoryContainer');
         const obForm = document.getElementById('obForm');
         const createStationForm = document.getElementById('createStationForm');
         const createStationError = document.getElementById('createStationError');
@@ -50,36 +48,20 @@
         let allStationCases = [];
         let allCasesMap = {};
         let currentKebeleId = '';
-        let suspectImageBase64 = '';
         let pendingDeleteId = null;
+
+        function setAutomaticDate() {
+            const obDateInput = document.getElementById('obDate');
+            if (!obDateInput) return;
+            const now = new Date();
+            now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+            obDateInput.value = now.toISOString().slice(0, 16);
+        }
+        setAutomaticDate();
 
         togglePasswordBtn.addEventListener('click', () => {
             const isPassword = loginPasswordInput.type === 'password';
             loginPasswordInput.type = isPassword ? 'text' : 'password';
-        });
-
-        window.handleImageUpload = (event) => {
-            const file = event.target.files[0];
-            if (file) {
-                const reader = new FileReader();
-                reader.onload = function(e) {
-                    suspectImageBase64 = e.target.result;
-                    const preview = document.getElementById('imagePreview');
-                    preview.src = suspectImageBase64;
-                    preview.classList.remove('hidden');
-                };
-                reader.readAsDataURL(file);
-            }
-        };
-
-        obCategory.addEventListener('change', (e) => {
-            if (e.target.value === 'Other') {
-                customCategoryContainer.classList.remove('hidden');
-                document.getElementById('obCustomCategory').setAttribute('required', 'true');
-            } else {
-                customCategoryContainer.classList.add('hidden');
-                document.getElementById('obCustomCategory').removeAttribute('required');
-            }
         });
 
         onAuthStateChanged(auth, async (user) => {
@@ -100,6 +82,7 @@
                             stationDashboard.classList.remove('hidden');
                             currentKebeleId = data.kebeleId || data.kebeleid || 'KB-00';
                             document.getElementById('stationCodeDisplay').textContent = `Xarunta: ${currentKebeleId}`;
+                            setAutomaticDate();
                             loadStationCases(db, currentKebeleId);
                         }
                     } else {
@@ -149,22 +132,18 @@
 
         obForm.addEventListener('submit', async (e) => {
             e.preventDefault();
-            const categoryVal = obCategory.value === 'Other' ? document.getElementById('obCustomCategory').value : obCategory.value;
+            setAutomaticDate();
 
             const recordData = {
                 kebeleid: currentKebeleId,
                 date: document.getElementById('obDate').value,
-                category: categoryVal,
-                informantName: document.getElementById('informantName').value,
-                informantPhone: document.getElementById('informantPhone').value,
-                informantFayda: document.getElementById('informantFayda').value,
-                informantRelation: document.getElementById('informantRelation').value,
-                suspectName: document.getElementById('obSuspect').value,
-                suspectPhone: document.getElementById('obPhone').value,
-                suspectImage: suspectImageBase64 || '',
-                description: document.getElementById('obDescription').value,
-                officerName: document.getElementById('officerName').value,
-                officerId: document.getElementById('officerId').value,
+                complainantName: document.getElementById('complainantName').value.trim(),
+                complainantPhone: document.getElementById('complainantPhone').value.trim(),
+                suspectName: document.getElementById('suspectName').value.trim(),
+                suspectFingerprint: document.getElementById('suspectFingerprint').value.trim(),
+                suspectPhone: document.getElementById('suspectPhone').value.trim(),
+                description: document.getElementById('caseDetails').value.trim(),
+                officerName: document.getElementById('registeringOfficer').value.trim(),
                 status: "Furan / Socda",
                 createdAt: serverTimestamp()
             };
@@ -173,9 +152,7 @@
                 await addDoc(collection(db, "occurrence_books"), recordData);
                 alert("Kiiska si guul leh ayaa loo diiwaan galiyay!");
                 obForm.reset();
-                document.getElementById('imagePreview').classList.add('hidden');
-                suspectImageBase64 = '';
-                customCategoryContainer.classList.add('hidden');
+                setAutomaticDate();
                 loadStationCases(db, currentKebeleId);
             } catch (err) {
                 alert("Cilad ayaa dhacday keydinta kiiska: " + err.message);
@@ -258,24 +235,28 @@
             cases.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
             cases.forEach((item) => {
                 allCasesMap[item.id] = item;
-                const imgHtml = item.suspectImage ? `<div class="mt-2"><img src="${item.suspectImage}" alt="Sawirka Eedeysanaha" class="w-20 h-20 object-cover rounded border shadow-sm"></div>` : '';
                 const statusColor = item.status === 'Xalilay / Dhamaaday' ? 'bg-emerald-100 text-emerald-800' : (item.status === 'Maxkamad La Gudbiyey' ? 'bg-purple-100 text-purple-800' : 'bg-amber-100 text-amber-800');
+                const dacwoodeName = item.complainantName || item.informantName || 'Lama hayo';
+                const dacwoodePhone = item.complainantPhone || item.informantPhone || 'Lama hayo';
+                const fingerprintText = item.suspectFingerprint || 'Lama gelin';
 
                 const div = document.createElement('div');
                 div.className = "p-4 border border-slate-200 rounded-xl bg-slate-50 space-y-2 shadow-sm text-sm";
                 div.innerHTML = `
                     <div class="flex justify-between items-center border-b border-slate-200 pb-1.5">
-                        <span class="font-bold text-slate-900 text-base">Qeybta: ${item.category}</span>
+                        <span class="font-bold text-slate-900 text-base">Eedaysane: ${item.suspectName || 'Lama yaqaan'}</span>
                         <span class="text-xs px-2.5 py-0.5 rounded-full font-semibold ${statusColor}">${item.status || 'Furan / Socda'}</span>
                     </div>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-slate-700">
-                        <p><strong>Soo Tabiye:</strong> ${item.informantName} (${item.informantPhone})</p>
-                        <p><strong>Eedeysanaha:</strong> ${item.suspectName || 'Lama yaqaan'} (Tel: ${item.suspectPhone || 'Lama hayo'})</p>
+                        <p><strong>Dacwoodaha:</strong> ${dacwoodeName} (${dacwoodePhone})</p>
+                        <p><strong>Lambarka Eedaysanaha:</strong> ${item.suspectPhone || 'Ikhtiyaari / Lama hayo'}</p>
                     </div>
-                    ${imgHtml}
-                    <p class="text-slate-600 bg-white p-2.5 rounded-lg border border-slate-200"><strong>Faahfaahin:</strong> ${item.description}</p>
+                    <p class="text-xs text-slate-700 bg-blue-50/70 px-2.5 py-1.5 rounded-lg border border-blue-100">
+                        <strong>Faraha Eedaysanaha:</strong> ${fingerprintText}
+                    </p>
+                    <p class="text-slate-600 bg-white p-2.5 rounded-lg border border-slate-200"><strong>Faahfaahin:</strong> ${item.description || ''}</p>
                     <div class="text-xs text-slate-500 flex justify-between pt-1">
-                        <span>Sarkaalka Qoray: ${item.officerName || 'Lama hayo'} (ID: ${item.officerId || 'N/A'})</span>
+                        <span>Sarkaalka Diiwaan Geliyay: ${item.officerName || 'Lama hayo'}</span>
                         <span class="text-slate-400">${item.date || ''}</span>
                     </div>
                     <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
@@ -362,23 +343,25 @@
 
                     let casesHtml = '';
                     cases.forEach(item => {
-                        const imgHtml = item.suspectImage ? `<div class="mt-2"><img src="${item.suspectImage}" alt="Sawirka Eedeysanaha" class="w-20 h-20 object-cover rounded border shadow-sm"></div>` : '';
                         const statusColor = item.status === 'Xalilay / Dhamaaday' ? 'bg-emerald-100 text-emerald-800' : (item.status === 'Maxkamad La Gudbiyey' ? 'bg-purple-100 text-purple-800' : 'bg-amber-100 text-amber-800');
+                        const dacwoodeName = item.complainantName || item.informantName || 'Lama hayo';
+                        const dacwoodePhone = item.complainantPhone || item.informantPhone || 'Lama hayo';
+                        const fingerprintText = item.suspectFingerprint || 'Lama gelin';
 
                         casesHtml += `
                             <div class="p-3 bg-white border-t border-slate-200 space-y-1 text-sm">
                                 <div class="flex justify-between items-center font-bold text-slate-900">
-                                    <span>Qeybta: ${item.category}</span>
+                                    <span>Eedaysane: ${item.suspectName || 'Lama yaqaan'}</span>
                                     <div class="flex items-center space-x-2">
                                         <span class="text-xs px-2 py-0.5 rounded-full font-semibold ${statusColor}">${item.status || 'Furan / Socda'}</span>
                                         <button onclick="deleteCaseRecord('${item.id}', this)" class="bg-red-600 hover:bg-red-700 text-white px-2.5 py-0.5 rounded text-xs font-semibold">Tirtir</button>
                                     </div>
                                 </div>
-                                <p><strong>Soo Tabiye:</strong> ${item.informantName} (${item.informantPhone})</p>
-                                <p><strong>Eedeysanaha:</strong> ${item.suspectName || 'Lama yaqaan'} (Tel: ${item.suspectPhone || 'Lama hayo'})</p>
-                                ${imgHtml}
-                                <p class="text-slate-600"><strong>Faahfaahin:</strong> ${item.description}</p>
-                                <p class="text-xs text-slate-500 pt-1">Sarkaalka Qoray: ${item.officerName || 'Lama hayo'} (ID: ${item.officerId || 'N/A'}) | Taariikhda: ${item.date || ''}</p>
+                                <p><strong>Dacwoodaha:</strong> ${dacwoodeName} (${dacwoodePhone})</p>
+                                <p><strong>Lambarka Eedaysanaha:</strong> ${item.suspectPhone || 'Ikhtiyaari / Lama hayo'}</p>
+                                <p><strong>Faraha Eedaysanaha:</strong> ${fingerprintText}</p>
+                                <p class="text-slate-600"><strong>Faahfaahin:</strong> ${item.description || ''}</p>
+                                <p class="text-xs text-slate-500 pt-1">Sarkaalka Diiwaan Geliyay: ${item.officerName || 'Lama hayo'} | Taariikhda: ${item.date || ''}</p>
                             </div>
                         `;
                     });
@@ -432,7 +415,7 @@
             <p class="text-slate-600 font-medium text-sm">Waxyar sug...</p>
         </div>
 
-        <!-- LOGIN VIEW STACKED VERTICALLY LIKE IMAGE 2 -->
+        <!-- LOGIN VIEW -->
         <div id="loginView" class="w-full max-w-md mx-auto py-4 hidden">
             <div class="flex flex-col items-center text-center mb-7">
                 <div class="w-16 h-16 rounded-2xl bg-slate-100 border border-slate-200/80 shadow-xs flex items-center justify-center p-1.5 mb-4">
@@ -443,7 +426,6 @@
             </div>
 
             <form id="loginForm" class="space-y-5">
-                <!-- Username / Email Field -->
                 <div>
                     <label for="loginEmail" class="flex items-center gap-1.5 text-sm font-semibold text-slate-700 mb-2">
                         <svg class="w-4 h-4 text-slate-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -458,7 +440,6 @@
                     </div>
                 </div>
 
-                <!-- Password Field -->
                 <div>
                     <label for="loginPassword" class="flex items-center gap-1.5 text-sm font-semibold text-slate-700 mb-2">
                         <svg class="w-4 h-4 text-slate-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -481,31 +462,28 @@
                     </div>
                 </div>
 
-                <!-- Remember Me Row -->
                 <div class="flex items-center justify-between text-xs pt-0.5">
                     <label class="flex items-center gap-2 text-slate-700 cursor-pointer select-none">
                         <input type="checkbox" id="rememberMe" class="w-4 h-4 rounded border-slate-300 text-[#2563eb] focus:ring-[#2563eb]">
-                        <span>galitaanka kaydi </span>
+                        <span>galitaanka kaydi</span>
                     </label>
                     <span class="text-[#2563eb] font-medium">Nidaamka e-OB</span>
                 </div>
 
-                <!-- Submit Button -->
                 <button type="submit" class="w-full bg-[#2563eb] hover:bg-blue-700 text-white font-semibold py-3 rounded-xl shadow-sm transition flex items-center justify-center gap-2 text-sm">
-                    <span>Hore U Soco </span>
+                    <span>Hore U Soco</span>
                     <span aria-hidden="true">→</span>
                 </button>
             </form>
 
             <div id="loginError" class="mt-4 text-red-600 font-medium text-sm text-center hidden"></div>
 
-            <!-- Security Badge Footer -->
             <div class="mt-8 text-center space-y-1">
                 <div class="inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-emerald-600">
                     <svg class="w-4 h-4 text-emerald-500" viewBox="0 0 24 24" fill="currentColor">
                         <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1 14l-3-3 1.41-1.41L11 13.17l4.59-4.59L17 10l-6 6z"/>
                     </svg>
-                    <span>Xogtaadu Way Dhawrsantahay · </span>
+                    <span>Xogtaadu Way Dhawrsantahay</span>
                 </div>
                 <p class="text-[11px] text-slate-400">SRS Digital OB Portal · 2026</p>
             </div>
@@ -525,94 +503,49 @@
             <div class="bg-white p-6 rounded-xl shadow-xs border border-slate-200">
                 <h3 class="text-lg font-bold text-slate-900 mb-4 border-b border-slate-200 pb-2">📝 Diwaan Gali Kiis Cusub (e-OB)</h3>
                 <form id="obForm" class="space-y-4">
-
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Taariikhda & Waqtiga</label>
-                            <input type="datetime-local" id="obDate" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]">
+                            <label for="obDate" class="block text-sm font-semibold text-slate-700 mb-1">Taariikhda (Automatic)</label>
+                            <input type="datetime-local" id="obDate" required readonly class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-slate-50 text-slate-700 outline-none">
                         </div>
                         <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Qeybta Kiiska</label>
-                            <select id="obCategory" required class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white outline-none focus:border-[#2563eb]">
-                                <option value="">-- Dooro Qeybta Kiiska --</option>
-                                <option value="Dagaal">Dagaal</option>
-                                <option value="Xatooyo">Xatooyo</option>
-                                <option value="Other">Other...</option>
-                            </select>
+                            <label for="complainantName" class="block text-sm font-semibold text-slate-700 mb-1">Magaca Dacwoodaha</label>
+                            <input type="text" id="complainantName" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Gali magaca dacwoodaha...">
+                        </div>
+                        <div>
+                            <label for="complainantPhone" class="block text-sm font-semibold text-slate-700 mb-1">Lambarka Dacwoodaha</label>
+                            <input type="text" id="complainantPhone" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="09XXXXXXXX">
                         </div>
                     </div>
 
-                    <div id="customCategoryContainer" class="hidden">
-                        <label class="block text-sm font-semibold text-slate-700 mb-1">Magaca Kiiska (Custom Incident Name)</label>
-                        <input type="text" id="obCustomCategory" class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Gali magaca kiiska...">
-                    </div>
-
-                    <hr class="my-2 border-slate-200">
-                    <h4 class="text-md font-bold text-slate-800">Xogta Qofka Soo Tabiyey</h4>
-
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Magaca Buuxa ee Soo Tabiye</label>
-                            <input type="text" id="informantName" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Tusaale: Maxamed Cali Cumar">
+                            <label for="suspectName" class="block text-sm font-semibold text-slate-700 mb-1">Magaca Eedaysanaha</label>
+                            <input type="text" id="suspectName" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Gali magaca eedaysanaha...">
                         </div>
                         <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Telefoonka Soo Tabiye</label>
-                            <input type="text" id="informantPhone" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="09XXXXXXXX">
-                        </div>
-                    </div>
-
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Fayda ID (FAN)</label>
-                            <input type="text" id="informantFayda" class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Gali FAN">
+                            <label for="suspectFingerprint" class="block text-sm font-semibold text-slate-700 mb-1">Faraha Eedaysanaha</label>
+                            <input type="text" id="suspectFingerprint" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Faraha / Fingerprint ID ama template...">
                         </div>
                         <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Xiriirka uu la leeyahay kiiska</label>
-                            <input type="text" id="informantRelation" class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Tusaale: Dhibane, Daris, Qaraabo...">
-                        </div>
-                    </div>
-
-                    <hr class="my-2 border-slate-200">
-                    <h4 class="text-md font-bold text-slate-800">Faahfaahinta Eedeysanaha & Sawirka</h4>
-
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Magaca Eedeysanaha (Haddii la yaqaan)</label>
-                            <input type="text" id="obSuspect" class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Magaca & Hooyadiis">
-                        </div>
-                        <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Telefoonka</label>
-                            <input type="text" id="obPhone" class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="09XXXXXXXX">
+                            <label for="suspectPhone" class="block text-sm font-semibold text-slate-700 mb-1">Lambarkiisa (Ikhtiyaari / Optional)</label>
+                            <input type="text" id="suspectPhone" class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="09XXXXXXXX (Ikhtiyaari)">
                         </div>
                     </div>
 
                     <div>
-                        <label class="block text-sm font-semibold text-slate-700 mb-1">Sawirka Eedeysanaha (Ka qaado Kaamirada ama soo geli)</label>
-                        <input type="file" id="suspectImageInput" accept="image/*" onchange="handleImageUpload(event)" class="w-full px-3 py-1.5 border border-slate-200 rounded-xl bg-white text-sm outline-none file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-[#2563eb] hover:file:bg-blue-100">
-                        <div class="mt-2">
-                            <img id="imagePreview" alt="Sawirka Eedeysanaha" class="w-24 h-24 object-cover rounded-lg border shadow-xs hidden">
-                        </div>
+                        <label for="caseDetails" class="block text-sm font-semibold text-slate-700 mb-1">Faahfaahinta Kiiska</label>
+                        <textarea id="caseDetails" rows="3" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Qor faahfaahinta kiiska..."></textarea>
                     </div>
 
                     <div>
-                        <label class="block text-sm font-semibold text-slate-700 mb-1">Faahfaahinta Dhacdada</label>
-                        <textarea id="obDescription" rows="3" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Qor halka, waqtiga, iyo sida ay wax u dhaceen..."></textarea>
+                        <label for="registeringOfficer" class="block text-sm font-semibold text-slate-700 mb-1">Sarkaalka Diiwaan Geliyay</label>
+                        <input type="text" id="registeringOfficer" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Magaca sarkaalka diiwaan geliyay...">
                     </div>
 
-                    <hr class="my-2 border-slate-200">
-                    <h4 class="text-md font-bold text-slate-800">Xogta Sarkaalka Diiwaangeliyay</h4>
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Magaca Sarkaalka Qoray OB-ga</label>
-                            <input type="text" id="officerName" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Magaca Sarkaalka...">
-                        </div>
-                        <div>
-                            <label class="block text-sm font-semibold text-slate-700 mb-1">Lambarka Sarkaalka Qoray OB-ga</label>
-                            <input type="text" id="officerId" required class="w-full px-3 py-2 border border-slate-200 rounded-xl outline-none focus:border-[#2563eb]" placeholder="Lambarka Aqoonsiga / Badge No...">
-                        </div>
-                    </div>
-
-                    <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 rounded-xl transition shadow-xs">Diiwaan Gali Kiiskaan</button>
+                    <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 rounded-xl transition shadow-xs">
+                        Diiwaan Gali Kiiskaan
+                    </button>
                 </form>
             </div>
 
