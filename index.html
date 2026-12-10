@@ -1257,20 +1257,28 @@
             });
         }
 
-        window.decideSuspectInfoRequest = async (requestId, decision) => {
+        window.decideSuspectInfoRequest = async (requestId, decision, btnElement) => {
+            const cardEl = btnElement ? btnElement.closest('[data-request-card]') : null;
+            if (btnElement) btnElement.disabled = true;
+
             try {
                 await updateDoc(doc(db, "suspect_info_requests", requestId), {
                     status: decision,
                     reviewedByEmail: currentUserEmail || "",
                     reviewedAt: serverTimestamp()
                 });
-                alert(decision === 'approved'
-                    ? "Codsiga xogta buuxda waa la ogolaaday (Accepted)."
-                    : "Codsiga xogta buuxda waa la diiday (Declined)."
-                );
-                loadSuperAdminInfoRequests(db);
+
+                if (cardEl) {
+                    cardEl.remove();
+                }
+
+                const container = document.getElementById('superAdminInfoRequestsContainer');
+                if (container && container.querySelectorAll('[data-request-card]').length === 0) {
+                    container.innerHTML = `<p class="text-slate-500 text-sm text-center py-4">Ma jiraan codsiyo cusub oo xog eedeysane ah oo sugaya go'aan.</p>`;
+                }
             } catch (err) {
                 alert("Cilad ayaa dhacday cusboonaysiinta codsiga: " + err.message);
+                if (btnElement) btnElement.disabled = false;
             }
         };
 
@@ -1280,33 +1288,25 @@
 
             try {
                 const snap = await getDocs(collection(database, "suspect_info_requests"));
-                const requests = [];
+                const pendingRequests = [];
                 snap.forEach((d) => {
-                    requests.push({ id: d.id, ...d.data() });
+                    const reqData = { id: d.id, ...d.data() };
+                    if (!reqData.status || reqData.status === 'pending') {
+                        pendingRequests.push(reqData);
+                    }
                 });
 
-                if (requests.length === 0) {
-                    container.innerHTML = `<p class="text-slate-500 text-sm text-center py-4">Ma jiraan codsiyo xog eedeysane ah oo soo dhacay.</p>`;
+                if (pendingRequests.length === 0) {
+                    container.innerHTML = `<p class="text-slate-500 text-sm text-center py-4">Ma jiraan codsiyo cusub oo xog eedeysane ah oo sugaya go'aan.</p>`;
                     return;
                 }
 
-                requests.sort((a, b) => {
-                    if (a.status === 'pending' && b.status !== 'pending') return -1;
-                    if (a.status !== 'pending' && b.status === 'pending') return 1;
-                    return 0;
-                });
-
                 container.innerHTML = "";
-                requests.forEach((req) => {
-                    const statusBadge = req.status === 'approved'
-                        ? `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800">La Ogolaaday (Approved)</span>`
-                        : req.status === 'declined'
-                            ? `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-red-100 text-red-800">La Diiday (Declined)</span>`
-                            : `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-amber-100 text-amber-800">Cusub / Sugaya (Pending)</span>`;
-
+                pendingRequests.forEach((req) => {
                     const scopeText = [req.zoneOrCouncil, req.woreda, req.kebele, req.kebeleid].filter(Boolean).join(" › ");
 
                     const card = document.createElement('div');
+                    card.setAttribute('data-request-card', req.id);
                     card.className = "p-4 rounded-xl border border-slate-200 bg-white shadow-xs space-y-2 text-sm";
                     card.innerHTML = `
                         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
@@ -1314,14 +1314,14 @@
                                 <p class="font-bold text-slate-900">Eedaysane: ${escapeHtml(req.suspectName || 'Lama yaqaan')} ${req.criminalId ? `(${escapeHtml(req.criminalId)})` : ''}</p>
                                 <p class="text-xs text-slate-500">Saldhigga Codsaday: <strong>${escapeHtml(scopeText || req.kebeleid || 'N/A')}</strong> · Isticmaalaha: ${escapeHtml(req.requestedByEmail || 'N/A')}</p>
                             </div>
-                            ${statusBadge}
+                            <span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-amber-100 text-amber-800">Cusub / Sugaya (Pending)</span>
                         </div>
                         <p class="text-xs text-slate-600 font-mono">Faraha / Template: ${escapeHtml(req.fingerprintTemplate || 'N/A')}</p>
                         <div class="flex flex-wrap items-center gap-2 pt-1">
-                            <button type="button" onclick="decideSuspectInfoRequest('${req.id}', 'approved')" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition">
+                            <button type="button" onclick="decideSuspectInfoRequest('${req.id}', 'approved', this)" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition">
                                 Ogolaaw (Accept)
                             </button>
-                            <button type="button" onclick="decideSuspectInfoRequest('${req.id}', 'declined')" class="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold transition">
+                            <button type="button" onclick="decideSuspectInfoRequest('${req.id}', 'declined', this)" class="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold transition">
                                 Diid (Decline)
                             </button>
                         </div>
@@ -1590,7 +1590,7 @@
             URL.revokeObjectURL(url);
         };
 
-        // BOTTOM SUPER ADMIN PURGE / ARCHIVE CLEANUP FOR SPECIFIC PERIOD & SCOPE
+        // BOTTOM SUPER ADMIN ARCHIVE & PERIOD DATA CLEANUP FOR SPECIFIC PERIOD & SCOPE
         function getMatchingPurgeCases() {
             const fromVal = document.getElementById('purgeFromDate').value;
             const toVal = document.getElementById('purgeToDate').value;
@@ -1920,7 +1920,7 @@
                 <!-- UPCOMING SUSPECT FULL INFORMATION REQUESTS -->
                 <div class="bg-amber-50/60 p-4 rounded-xl border border-amber-200 space-y-3">
                     <h4 class="font-bold text-sm text-slate-900">🔔 Codsiyada Xogta Buuxda ee Eedaysanayaasha (Suspect Information Requests)</h4>
-                    <p class="text-xs text-slate-600">Saldhigyada codsada xogta buuxda ee kiis hore ayaad halkan ka aqbalaysaa (Accept) ama ka diidaysaa (Decline).</p>
+                    <p class="text-xs text-slate-600">Saldhigyada codsada xogta buuxda ee kiis hore ayaad halkan ka aqbalaysaa (Accept) ama ka diidaysaa (Decline). Markaad go'aan gaarto codsigu wuu ka baxayaa liiska.</p>
                     <div id="superAdminInfoRequestsContainer" class="space-y-2.5 max-h-[420px] overflow-y-auto">
                         <p class="text-slate-500 text-sm text-center py-3">Codsiyada waa la soo dejinayaa...</p>
                     </div>
