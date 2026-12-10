@@ -6,6 +6,41 @@
     <title>Xafiiska Nabadgalyada DDS</title>
     <!-- Tailwind CSS CDN -->
     <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @media print {
+            body {
+                background: #ffffff !important;
+                color: #000000 !important;
+            }
+            .no-print {
+                display: none !important;
+            }
+            #printReportArea {
+                display: block !important;
+                box-shadow: none !important;
+                border: none !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                width: 100% !important;
+            }
+            table {
+                width: 100% !important;
+                border-collapse: collapse !important;
+                font-size: 11px !important;
+            }
+            th, td {
+                border: 1px solid #334155 !important;
+                padding: 6px 8px !important;
+                text-align: left !important;
+            }
+            thead {
+                display: table-header-group;
+            }
+            tr {
+                break-inside: avoid;
+            }
+        }
+    </style>
     <!-- Firebase SDKs -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
@@ -59,7 +94,9 @@
         const gartayConfirmBtn = document.getElementById('gartayConfirmBtn');
 
         let allStationCases = [];
+        let allAdminCases = [];
         let allCasesMap = {};
+        let currentUserRole = '';
         let currentKebeleId = '';
         let currentUserEmail = '';
         let pendingDeleteId = null;
@@ -67,6 +104,7 @@
         let matchedOlderCases = [];
         let userInfoRequestsByCriminal = {};
         let suspectImageBase64 = '';
+        let currentFilteredReportRows = [];
 
         function escapeHtml(str) {
             return String(str || "")
@@ -85,6 +123,15 @@
             obDateInput.value = now.toISOString().slice(0, 16);
         }
         setAutomaticDate();
+
+        function initDefaultReportMonth() {
+            const monthInput = document.getElementById('reportMonthInput');
+            if (!monthInput) return;
+            const now = new Date();
+            now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+            monthInput.value = now.toISOString().slice(0, 7); // YYYY-MM
+        }
+        initDefaultReportMonth();
 
         function resetSuspectImage() {
             suspectImageBase64 = '';
@@ -156,7 +203,6 @@
             return arr;
         }
 
-        // Prompts the phone's built-in biometric sensor (fingerprint / face) via WebAuthn for testing
         async function verifyWithPhoneBiometricSensor(label = "SUSPECT-SCAN") {
             if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.create) {
                 return false;
@@ -190,7 +236,6 @@
             return true;
         }
 
-        // Future dedicated hardware scanner bridge hook (for when you buy a physical fingerprint scanner later)
         function captureFromFutureScanner() {
             return new Promise((resolve) => {
                 let settled = false;
@@ -290,7 +335,6 @@
                     const key = reqData.criminalId || reqData.fingerprintTemplate;
                     if (!key) return;
                     const existing = map[key];
-                    // Prefer approved over pending over declined
                     if (!existing) {
                         map[key] = reqData;
                     } else if (existing.status !== 'approved' && reqData.status === 'approved') {
@@ -455,10 +499,8 @@
             fingerprintStatus.textContent = "Fadlan faraha saar sensor-ka telefoonka...";
             fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
 
-            // 1. Check if future external scanner bridge is connected
             let scanKey = await captureFromFutureScanner();
 
-            // 2. Otherwise prompt the phone's biometric sensor for verification
             if (!scanKey) {
                 const typedName = document.getElementById('suspectName').value.trim();
                 try {
@@ -467,7 +509,6 @@
                     console.warn("Phone biometric prompt skipped/unavailable:", bioErr);
                 }
 
-                // Load saved fingers so tester can pick the exact same finger key for repeat recognition
                 let savedProfiles = [];
                 try {
                     savedProfiles = await getSavedFingerProfiles();
@@ -506,7 +547,6 @@
                     matchedCriminalBiodata = existingCriminal;
                     matchedOlderCases = await fetchOlderCasesForCriminal(existingCriminal.criminalId || existingCriminal.id, normalized);
 
-                    // Do NOT auto-fill the form fields; show the "Gartay" pop-up with biodata & older cases as suggestion
                     openGartayPopup(existingCriminal, matchedOlderCases);
 
                     const nextVisit = (existingCriminal.caseCount || matchedOlderCases.length || 1) + 1;
@@ -546,17 +586,22 @@
                     const userDoc = await getDoc(doc(db, "users", user.uid));
                     if (userDoc.exists()) {
                         const data = userDoc.data();
+                        currentUserRole = data.role || 'station_user';
                         if (data.role === 'super_admin') {
                             adminDashboard.classList.remove('hidden');
-                            loadSuperAdminFiles(db);
+                            document.getElementById('reportStationFilterWrapper').classList.remove('hidden');
+                            await loadSuperAdminFiles(db);
                             loadSuperAdminInfoRequests(db);
+                            generateMonthlySuspectReport();
                         } else {
                             stationDashboard.classList.remove('hidden');
+                            document.getElementById('reportStationFilterWrapper').classList.add('hidden');
                             currentKebeleId = data.kebeleId || data.kebeleid || 'KB-00';
                             document.getElementById('stationCodeDisplay').textContent = `Xarunta: ${currentKebeleId}`;
                             setAutomaticDate();
                             await refreshUserInfoRequests(currentKebeleId);
-                            loadStationCases(db, currentKebeleId);
+                            await loadStationCases(db, currentKebeleId);
+                            generateMonthlySuspectReport();
                         }
                     } else {
                         stationDashboard.classList.add('hidden');
@@ -570,6 +615,7 @@
                 loginView.classList.remove('hidden');
                 stationDashboard.classList.add('hidden');
                 adminDashboard.classList.add('hidden');
+                document.getElementById('monthlyReportSection').classList.add('hidden');
                 authHeader.classList.add('hidden');
             }
         });
@@ -719,7 +765,8 @@
                 resetSuspectImage();
                 resetFingerprintState();
                 setAutomaticDate();
-                loadStationCases(db, currentKebeleId);
+                await loadStationCases(db, currentKebeleId);
+                generateMonthlySuspectReport();
             } catch (err) {
                 alert("Cilad ayaa dhacday keydinta kiiska: " + err.message);
             }
@@ -729,7 +776,8 @@
             try {
                 await updateDoc(doc(db, "occurrence_books", caseId), { status: newStatus });
                 alert("Xaaladda kiiska si guul leh ayaa loo bedelay!");
-                loadStationCases(db, currentKebeleId);
+                await loadStationCases(db, currentKebeleId);
+                generateMonthlySuspectReport();
             } catch (err) {
                 alert("Cilad ayaa dhacday cusboonaysiinta: " + err.message);
             }
@@ -765,7 +813,8 @@
                 await deleteDoc(doc(db, "occurrence_books", caseId));
                 delete allCasesMap[caseId];
                 alert("Kiiska si guul leh ayaa loo tirtiray!");
-                loadSuperAdminFiles(db);
+                await loadSuperAdminFiles(db);
+                generateMonthlySuspectReport();
             } catch (err) {
                 alert("Cilad ayaa dhacday tirtiridda kiiska: " + err.message);
                 btnElement.disabled = false;
@@ -910,7 +959,7 @@
         window.decideSuspectInfoRequest = async (requestId, decision) => {
             try {
                 await updateDoc(doc(db, "suspect_info_requests", requestId), {
-                    status: decision, // 'approved' or 'declined'
+                    status: decision,
                     reviewedByEmail: currentUserEmail || "",
                     reviewedAt: serverTimestamp()
                 });
@@ -988,6 +1037,7 @@
             try {
                 const querySnapshot = await getDocs(collection(database, "occurrence_books"));
                 filesContainer.innerHTML = "";
+                allAdminCases = [];
 
                 if (querySnapshot.empty) {
                     filesContainer.innerHTML = `<p class="text-slate-500 text-sm text-center py-4">Weli lama diiwaan gelin wax kiis ah saldhigyada.</p>`;
@@ -997,6 +1047,7 @@
                 const kebeleMap = {};
                 querySnapshot.forEach((docSnap) => {
                     const data = { id: docSnap.id, ...docSnap.data() };
+                    allAdminCases.push(data);
                     allCasesMap[data.id] = data;
                     const kebele = data.kebeleid || data.kebeleId || 'Lama Aqoonsan';
                     if (!kebeleMap[kebele]) {
@@ -1004,6 +1055,19 @@
                     }
                     kebeleMap[kebele].push(data);
                 });
+
+                const stationSelect = document.getElementById('reportStationFilter');
+                if (stationSelect) {
+                    const currentVal = stationSelect.value;
+                    stationSelect.innerHTML = `<option value="ALL">Dhammaan Saldhigyada (All Stations)</option>`;
+                    Object.keys(kebeleMap).sort().forEach((k) => {
+                        const opt = document.createElement('option');
+                        opt.value = k;
+                        opt.textContent = k;
+                        stationSelect.appendChild(opt);
+                    });
+                    if (currentVal) stationSelect.value = currentVal;
+                }
 
                 Object.keys(kebeleMap).forEach((kebele) => {
                     const cases = kebeleMap[kebele];
@@ -1057,12 +1121,141 @@
                 filesContainer.innerHTML = `<p class="text-red-500 text-sm text-center py-4">Cilad ayaa ka dhacday soo dejinta faylasha.</p>`;
             }
         }
+
+        // MONTHLY PRINTABLE SUSPECTS REPORT (ORDERLY TABLE + PRINT + CSV)
+        window.generateMonthlySuspectReport = () => {
+            const reportSection = document.getElementById('monthlyReportSection');
+            const monthVal = document.getElementById('reportMonthInput').value; // YYYY-MM
+            const stationVal = document.getElementById('reportStationFilter').value || 'ALL';
+            const sortVal = document.getElementById('reportSortOrder').value || 'date_asc';
+            const tbody = document.getElementById('monthlyReportTableBody');
+            const headerMeta = document.getElementById('printReportHeaderMeta');
+            const countSummary = document.getElementById('monthlyReportCountSummary');
+
+            reportSection.classList.remove('hidden');
+
+            const sourceCases = currentUserRole === 'super_admin' ? allAdminCases : allStationCases;
+            let filtered = sourceCases.filter((item) => {
+                const matchMonth = monthVal ? (item.date && item.date.startsWith(monthVal)) : true;
+                const itemStation = item.kebeleid || item.kebeleId || '';
+                const matchStation = (currentUserRole === 'super_admin' && stationVal !== 'ALL')
+                    ? itemStation === stationVal
+                    : true;
+                return matchMonth && matchStation;
+            });
+
+            if (sortVal === 'date_asc') {
+                filtered.sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0));
+            } else if (sortVal === 'date_desc') {
+                filtered.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+            } else if (sortVal === 'name_asc') {
+                filtered.sort((a, b) => (a.suspectName || '').localeCompare(b.suspectName || ''));
+            }
+
+            currentFilteredReportRows = filtered;
+
+            const stationScopeText = currentUserRole === 'super_admin'
+                ? (stationVal === 'ALL' ? 'Dhammaan Saldhigyada' : `Saldhigga: ${stationVal}`)
+                : `Saldhigga: ${currentKebeleId}`;
+
+            headerMeta.textContent = `Bisha Warbixinta: ${monthVal || 'Dhammaan'} | ${stationScopeText} | La Soo Saaray: ${new Date().toLocaleDateString()}`;
+            countSummary.textContent = `Wadarta Eedaysanayaasha La Diiwaan Geliyay: ${filtered.length}`;
+
+            if (filtered.length === 0) {
+                tbody.innerHTML = `
+                    <tr>
+                        <td colspan="9" class="py-6 text-center text-slate-500 text-sm">
+                            Ma jiraan eedaysanayaal la diiwaan geliyay bisha la doortay (${escapeHtml(monthVal || 'N/A')}).
+                        </td>
+                    </tr>
+                `;
+                return;
+            }
+
+            tbody.innerHTML = filtered.map((item, idx) => {
+                const rowNum = idx + 1;
+                const visitText = item.isRepeatOffender
+                    ? `Markii ${item.visitNumber || ((item.priorCasesCount || 1) + 1)}-aad (Repeat)`
+                    : `Markii 1-aad (First-Time)`;
+                const photoCell = item.suspectImage
+                    ? `<img src="${item.suspectImage}" alt="Sawir" class="w-10 h-10 object-cover rounded border border-slate-300 mx-auto">`
+                    : `<span class="text-slate-400 text-[11px]">Sawir la'aan</span>`;
+
+                return `
+                    <tr class="hover:bg-slate-50 border-b border-slate-200 text-xs">
+                        <td class="py-2 px-2.5 font-bold text-slate-800 text-center">${rowNum}</td>
+                        <td class="py-2 px-2.5 font-mono font-semibold text-slate-900">${escapeHtml(item.criminalId || 'N/A')}</td>
+                        <td class="py-2 px-2.5 text-center">${photoCell}</td>
+                        <td class="py-2 px-2.5 font-bold text-slate-900">${escapeHtml(item.suspectName || 'Lama yaqaan')}</td>
+                        <td class="py-2 px-2.5 text-slate-700">${escapeHtml(item.suspectPhone || 'Lama hayo')}</td>
+                        <td class="py-2 px-2.5 font-semibold text-slate-700">${escapeHtml(item.kebeleid || item.kebeleId || 'N/A')}</td>
+                        <td class="py-2 px-2.5 text-slate-700">${escapeHtml((item.date || '').replace('T', ' '))}</td>
+                        <td class="py-2 px-2.5 font-semibold ${item.isRepeatOffender ? 'text-red-700' : 'text-slate-700'}">${visitText}</td>
+                        <td class="py-2 px-2.5 text-slate-800">${escapeHtml(item.status || 'Furan / Socda')}</td>
+                    </tr>
+                `;
+            }).join('');
+        };
+
+        window.printMonthlySuspectReport = () => {
+            window.print();
+        };
+
+        window.exportMonthlySuspectsCSV = () => {
+            if (!currentFilteredReportRows || currentFilteredReportRows.length === 0) {
+                alert("Ma jiraan xog la soo dejiyo bisha la doortay.");
+                return;
+            }
+            const monthVal = document.getElementById('reportMonthInput').value || 'all';
+            const headers = [
+                "No",
+                "Criminal_ID",
+                "Magaca_Eedaysanaha",
+                "Telefoonka_Eedaysanaha",
+                "Saldhigga",
+                "Taariikhda",
+                "Tirada_Soo_Noqoshada",
+                "Dacwoodaha",
+                "Sarkaalka",
+                "Xaaladda_Kiiska"
+            ];
+
+            const csvRows = [headers.join(",")];
+            currentFilteredReportRows.forEach((item, idx) => {
+                const visitText = item.isRepeatOffender
+                    ? `Markii ${item.visitNumber || ((item.priorCasesCount || 1) + 1)}-aad`
+                    : `Markii 1-aad`;
+                const row = [
+                    idx + 1,
+                    item.criminalId || "",
+                    item.suspectName || "",
+                    item.suspectPhone || "",
+                    item.kebeleid || item.kebeleId || "",
+                    (item.date || "").replace("T", " "),
+                    visitText,
+                    item.complainantName || item.informantName || "",
+                    item.officerName || "",
+                    item.status || ""
+                ].map(v => `"${String(v).replace(/"/g, '""')}"`);
+                csvRows.push(row.join(","));
+            });
+
+            const blob = new Blob([csvRows.join("\n")], { type: "text/csv;charset=utf-8;" });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = `Eedaysanayaasha_Bisha_${monthVal}.csv`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+        };
     </script>
 </head>
 <body class="bg-[#f8fafc] font-sans text-slate-900 min-h-screen flex flex-col justify-between">
 
     <!-- "GARTAY" REPEAT OFFENDER POP-UP MODAL -->
-    <div id="gartayModal" class="hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+    <div id="gartayModal" class="no-print hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
         <div class="bg-white max-w-2xl w-full rounded-2xl border-2 border-red-400 shadow-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
             <div id="gartayModalContent"></div>
             <div class="pt-2 border-t border-slate-200 flex justify-end">
@@ -1074,8 +1267,8 @@
     </div>
 
     <!-- HEADER BAR FOR LOGGED-IN USERS -->
-    <header id="authHeader" class="hidden bg-white border-b border-slate-200 shadow-xs">
-        <div class="max-w-4xl mx-auto px-4 py-3 flex items-center justify-between">
+    <header id="authHeader" class="no-print hidden bg-white border-b border-slate-200 shadow-xs">
+        <div class="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
             <div class="flex items-center space-x-3">
                 <div class="w-10 h-10 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center overflow-hidden">
                     <img src="images/srslogo.jpg" alt="SRSP Logo" class="w-full h-full object-cover">
@@ -1093,16 +1286,16 @@
     </header>
 
     <!-- MAIN CONTAINER -->
-    <main class="max-w-4xl mx-auto px-4 py-8 flex-grow w-full flex flex-col justify-center">
+    <main class="max-w-5xl mx-auto px-4 py-8 flex-grow w-full flex flex-col justify-center space-y-6">
 
         <!-- LOADING VIEW -->
-        <div id="loadingView" class="flex flex-col items-center justify-center py-12">
+        <div id="loadingView" class="no-print flex flex-col items-center justify-center py-12">
             <div class="animate-spin rounded-full h-10 w-10 border-b-2 border-[#2563eb] mb-2"></div>
             <p class="text-slate-600 font-medium text-sm">Waxyar sug...</p>
         </div>
 
         <!-- LOGIN VIEW -->
-        <div id="loginView" class="w-full max-w-md mx-auto py-4 hidden">
+        <div id="loginView" class="no-print w-full max-w-md mx-auto py-4 hidden">
             <div class="flex flex-col items-center text-center mb-7">
                 <div class="w-16 h-16 rounded-2xl bg-slate-100 border border-slate-200/80 shadow-xs flex items-center justify-center p-1.5 mb-4">
                     <img src="images/srslogo.jpg" alt="Astaanta Xafiiska" class="w-full h-full object-contain rounded-xl">
@@ -1176,7 +1369,7 @@
         </div>
 
         <!-- KEBELE / STATION USER DASHBOARD -->
-        <div id="stationDashboard" class="hidden space-y-6">
+        <div id="stationDashboard" class="no-print hidden space-y-6">
             <div class="bg-white p-4 rounded-xl shadow-xs border border-slate-200 flex justify-between items-center">
                 <div>
                     <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Xarunta / Qabalaha:</span>
@@ -1204,10 +1397,10 @@
                         </div>
                     </div>
 
-                    <!-- INLINE REPEAT OFFENDER SUMMARY & SUGGESTION BOX (AFTER DISMISSING MODAL) -->
+                    <!-- INLINE REPEAT OFFENDER SUMMARY & SUGGESTION BOX -->
                     <div id="repeatOffenderAlert" class="hidden p-4 rounded-xl border-2 border-red-400 bg-red-50"></div>
 
-                    <!-- PHONE BIOMETRIC SCANNER ACTION BAR (FOR TESTING) -->
+                    <!-- PHONE BIOMETRIC SCANNER ACTION BAR -->
                     <div class="p-4 rounded-xl border border-blue-200 bg-blue-50/50 space-y-2">
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                             <div>
@@ -1278,8 +1471,8 @@
             </div>
         </div>
 
-        <!-- SUPER ADMIN PANEL WITH FOLDERS/FILES PER KEBELE & INFO REQUESTS -->
-        <div id="adminDashboard" class="hidden space-y-6">
+        <!-- SUPER ADMIN PANEL -->
+        <div id="adminDashboard" class="no-print hidden space-y-6">
             <div class="bg-white p-6 rounded-xl shadow-xs border border-slate-200 space-y-6">
                 <h3 class="text-xl font-bold text-slate-900 border-b border-slate-200 pb-2">Guddiga Maamulka Sare (Super Admin)</h3>
 
@@ -1316,10 +1509,89 @@
             </div>
         </div>
 
+        <!-- PRINTABLE MONTHLY SUSPECTS REPORT (SHARED BY STATION & SUPER ADMIN) -->
+        <section id="monthlyReportSection" class="hidden bg-white p-6 rounded-xl shadow-xs border border-slate-200 space-y-4">
+            <div class="no-print flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+                <div>
+                    <h3 class="text-lg font-bold text-slate-900">🖨️ Warbixinta Eedaysanayaasha Bisha (Printable List)</h3>
+                    <p class="text-xs text-slate-500">Dooro bisha si aad u hesho liis nidaamsan oo aad u daabici karto Taliyaha (Commander).</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" onclick="printMonthlySuspectReport()" class="bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2 rounded-xl text-xs transition">
+                        🖨️ Daabac / Save PDF
+                    </button>
+                    <button type="button" onclick="exportMonthlySuspectsCSV()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2 rounded-xl text-xs transition">
+                        📥 Soo Deji Excel (CSV)
+                    </button>
+                </div>
+            </div>
+
+            <!-- FILTER CONTROLS (HIDDEN WHEN PRINTING) -->
+            <div class="no-print grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                <div>
+                    <label for="reportMonthInput" class="block text-xs font-semibold text-slate-600 mb-1">Dooro Bisha (Month)</label>
+                    <input type="month" id="reportMonthInput" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                </div>
+                <div id="reportStationFilterWrapper" class="hidden">
+                    <label for="reportStationFilter" class="block text-xs font-semibold text-slate-600 mb-1">Saldhigga (Station)</label>
+                    <select id="reportStationFilter" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                        <option value="ALL">Dhammaan Saldhigyada (All Stations)</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="reportSortOrder" class="block text-xs font-semibold text-slate-600 mb-1">Habka Kala Horraynta (Order)</label>
+                    <select id="reportSortOrder" onchange="generateMonthlySuspectReport()" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-sm bg-white outline-none">
+                        <option value="date_asc">Taariikhda (1-aad ilaa Ugu Dambeeyay)</option>
+                        <option value="date_desc">Ugu Cusub (Newest First)</option>
+                        <option value="name_asc">Magaca (A - Z)</option>
+                    </select>
+                </div>
+            </div>
+
+            <!-- PRINTABLE REPORT DOCUMENT AREA -->
+            <div id="printReportArea" class="space-y-3">
+                <div class="border-b-2 border-slate-800 pb-3 flex items-center justify-between gap-4">
+                    <div>
+                        <p class="text-xs font-bold uppercase tracking-wider text-slate-600">Dawladda Deegaanka Soomaalida (DDS)</p>
+                        <h2 class="text-lg font-extrabold text-slate-900">Xafiiska Nabadgalyada — Liiska Eedaysanayaasha La Diiwaan Geliyay</h2>
+                        <p id="printReportHeaderMeta" class="text-xs text-slate-600 mt-0.5"></p>
+                    </div>
+                    <div class="text-right">
+                        <span id="monthlyReportCountSummary" class="inline-block bg-slate-100 border border-slate-300 text-slate-900 font-bold text-xs px-3 py-1.5 rounded-lg"></span>
+                    </div>
+                </div>
+
+                <div class="overflow-x-auto">
+                    <table class="w-full border border-slate-300 rounded-lg overflow-hidden">
+                        <thead class="bg-slate-100 text-slate-800 text-xs uppercase">
+                            <tr>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-center w-10">#</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">ID-ga</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-center">Sawir</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Magaca Eedaysanaha</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Telefoonka</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Saldhigga</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Taariikhda</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Diiwaanka</th>
+                                <th class="py-2.5 px-2.5 border-b border-slate-300 text-left">Xaaladda</th>
+                            </tr>
+                        </thead>
+                        <tbody id="monthlyReportTableBody" class="divide-y divide-slate-200 bg-white">
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="pt-4 flex justify-between text-xs text-slate-600">
+                    <span>Diyaariyey: ________________________</span>
+                    <span>Saxiixa & Shaabadda Taliyaha: ________________________</span>
+                </div>
+            </div>
+        </section>
+
     </main>
 
     <!-- FOOTER WITH WHATSAPP LINK ON MOOGE SOLUTIONS -->
-    <footer class="py-5 px-4 text-center text-xs text-slate-500">
+    <footer class="no-print py-5 px-4 text-center text-xs text-slate-500">
         <p>
             ©️ <a href="https://api.whatsapp.com/send?phone=251987103141" class="text-[#2563eb] hover:underline font-semibold">mooge solutions</a> 2026
         </p>
