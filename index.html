@@ -54,13 +54,28 @@
         const repeatAlertBox = document.getElementById('repeatOffenderAlert');
         const suspectImageInput = document.getElementById('suspectImageInput');
         const suspectImagePreview = document.getElementById('suspectImagePreview');
+        const gartayModal = document.getElementById('gartayModal');
+        const gartayModalContent = document.getElementById('gartayModalContent');
+        const gartayConfirmBtn = document.getElementById('gartayConfirmBtn');
 
         let allStationCases = [];
         let allCasesMap = {};
         let currentKebeleId = '';
+        let currentUserEmail = '';
         let pendingDeleteId = null;
         let matchedCriminalBiodata = null;
+        let matchedOlderCases = [];
+        let userInfoRequestsByCriminal = {};
         let suspectImageBase64 = '';
+
+        function escapeHtml(str) {
+            return String(str || "")
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
+        }
 
         function setAutomaticDate() {
             const obDateInput = document.getElementById('obDate');
@@ -121,11 +136,14 @@
 
         function resetFingerprintState() {
             matchedCriminalBiodata = null;
+            matchedOlderCases = [];
             fingerprintTemplateInput.value = "";
             fingerprintStatus.textContent = "Tijaabo: Taabo 'Scan Fingerprint' si aad u isticmaasho sensor-ka telefoonka";
             fingerprintStatus.className = "text-xs text-slate-500 mt-0.5";
             repeatAlertBox.classList.add("hidden");
             repeatAlertBox.innerHTML = "";
+            gartayModal.classList.add("hidden");
+            gartayModalContent.innerHTML = "";
         }
 
         function normalizeTemplate(raw) {
@@ -240,35 +258,198 @@
             return { id: docSnap.id, ...docSnap.data() };
         }
 
-        function showRepeatOffenderAlert(biodata) {
+        async function fetchOlderCasesForCriminal(criminalId, fingerprintTemplate) {
+            const casesById = {};
+            if (criminalId) {
+                const qByCrim = query(collection(db, "occurrence_books"), where("criminalId", "==", criminalId));
+                const snapCrim = await getDocs(qByCrim);
+                snapCrim.forEach((d) => {
+                    casesById[d.id] = { id: d.id, ...d.data() };
+                });
+            }
+            if (fingerprintTemplate) {
+                const qByFp = query(collection(db, "occurrence_books"), where("suspectFingerprint", "==", fingerprintTemplate));
+                const snapFp = await getDocs(qByFp);
+                snapFp.forEach((d) => {
+                    casesById[d.id] = { id: d.id, ...d.data() };
+                });
+            }
+            const list = Object.values(casesById);
+            list.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+            return list;
+        }
+
+        async function refreshUserInfoRequests(kebele) {
+            if (!kebele) return;
+            try {
+                const q = query(collection(db, "suspect_info_requests"), where("kebeleid", "==", kebele));
+                const snap = await getDocs(q);
+                const map = {};
+                snap.forEach((d) => {
+                    const reqData = { id: d.id, ...d.data() };
+                    const key = reqData.criminalId || reqData.fingerprintTemplate;
+                    if (!key) return;
+                    const existing = map[key];
+                    // Prefer approved over pending over declined
+                    if (!existing) {
+                        map[key] = reqData;
+                    } else if (existing.status !== 'approved' && reqData.status === 'approved') {
+                        map[key] = reqData;
+                    } else if (existing.status === 'declined' && reqData.status === 'pending') {
+                        map[key] = reqData;
+                    }
+                });
+                userInfoRequestsByCriminal = map;
+            } catch (err) {
+                console.error("Error loading user info requests:", err);
+            }
+        }
+
+        window.requestFullSuspectInfo = async (criminalId, fingerprintTemplate, suspectName) => {
+            const key = criminalId || fingerprintTemplate;
+            if (!key) return;
+
+            try {
+                await addDoc(collection(db, "suspect_info_requests"), {
+                    criminalId: criminalId || "",
+                    fingerprintTemplate: fingerprintTemplate || "",
+                    suspectName: suspectName || "Lama yaqaan",
+                    kebeleid: currentKebeleId,
+                    requestedByEmail: currentUserEmail || "",
+                    status: "pending",
+                    createdAt: serverTimestamp()
+                });
+
+                await refreshUserInfoRequests(currentKebeleId);
+                alert("Codsigga xogta buuxda waa loo diray Super Admin. Markuu aqbalo ayaad arki kartaa faahfaahinta buuxda.");
+
+                if (matchedCriminalBiodata) {
+                    renderRepeatOffenderPanels(matchedCriminalBiodata, matchedOlderCases);
+                }
+                loadStationCases(db, currentKebeleId);
+            } catch (err) {
+                alert("Cilad ayaa dhacday dirista codsiga: " + err.message);
+            }
+        };
+
+        function buildOlderCasesHtml(biodata, olderCases) {
+            const crimId = biodata.criminalId || biodata.id;
+            const fp = biodata.fingerprintTemplate || "";
+            const reqKey = crimId || fp;
+            const reqRecord = userInfoRequestsByCriminal[reqKey];
+            const isApproved = reqRecord && reqRecord.status === "approved";
+            const isPending = reqRecord && reqRecord.status === "pending";
+            const isDeclined = reqRecord && reqRecord.status === "declined";
+
+            let actionControlHtml = "";
+            if (isApproved) {
+                actionControlHtml = `<span class="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">✓ Xogta Buuxda Waa La Ogolaaday (Approved)</span>`;
+            } else if (isPending) {
+                actionControlHtml = `<span class="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold bg-amber-100 text-amber-800 border border-amber-200">⏳ Codsi Waa La Sugayaa (Pending Super Admin)</span>`;
+            } else {
+                const label = isDeclined ? "Codso Mar Kale (Declined Earlier)" : "Request Full Information";
+                actionControlHtml = `
+                    <button type="button" onclick="requestFullSuspectInfo('${escapeHtml(crimId)}', '${escapeHtml(fp)}', '${escapeHtml(biodata.fullName || '')}')" class="px-3 py-1.5 bg-[#2563eb] hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition">
+                        ${label}
+                    </button>
+                `;
+            }
+
+            if (!olderCases || olderCases.length === 0) {
+                return `
+                    <div class="mt-2.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span class="text-slate-600"><strong>Kiisaskii Hore (Suggestion Only):</strong> Xog kiis hore lama hayo, balse biodata-ga ayaa jira.</span>
+                        ${actionControlHtml}
+                    </div>
+                `;
+            }
+
+            const itemsHtml = olderCases.map((c, idx) => {
+                const visitNum = olderCases.length - idx;
+                const fullInfoBlock = isApproved
+                    ? `
+                        <div class="mt-1.5 p-2 rounded bg-emerald-50/80 border border-emerald-200 text-slate-800 space-y-1">
+                            <p><strong>Dacwoodaha:</strong> ${escapeHtml(c.complainantName || c.informantName || 'Lama hayo')} (${escapeHtml(c.complainantPhone || c.informantPhone || 'Lama hayo')})</p>
+                            <p><strong>Lambarka Eedaysanaha:</strong> ${escapeHtml(c.suspectPhone || 'Lama hayo')}</p>
+                            <p><strong>Sarkaalka Diiwaan Geliyay:</strong> ${escapeHtml(c.officerName || 'Lama hayo')}</p>
+                            <p><strong>Faahfaahin Buuxda:</strong> ${escapeHtml(c.description || 'Lama hayo')}</p>
+                        </div>
+                    `
+                    : `
+                        <p class="mt-1 text-slate-500 italic">
+                            Tixraac kooban (Suggestion): Kiis hore oo ka dhacay saldhigga <strong>${escapeHtml(c.kebeleid || 'N/A')}</strong> (${escapeHtml(c.date || 'Taariikh la’aan')}) — Xaaladda: <strong>${escapeHtml(c.status || 'Furan / Socda')}</strong>. Guji "Request Full Information" si Super Admin kuu ogolaado faahfaahinta buuxda.
+                        </p>
+                    `;
+
+                return `
+                    <div class="p-2.5 rounded-lg bg-white border border-slate-200 text-xs">
+                        <div class="flex flex-wrap items-center justify-between gap-1 font-bold text-slate-800">
+                            <span>Tixraac Kiis Hore #${visitNum} (Suggestion)</span>
+                            <span class="text-[11px] text-slate-500">${escapeHtml(c.kebeleid || '')} · ${escapeHtml(c.date || '')}</span>
+                        </div>
+                        ${fullInfoBlock}
+                    </div>
+                `;
+            }).join("");
+
+            return `
+                <div class="mt-2.5 p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-extrabold text-amber-950">💡 Kiisaskii Hore (Suggestion Only — Xogta Buuxda Waxaa Ogolaada Super Admin):</span>
+                        ${actionControlHtml}
+                    </div>
+                    <div class="space-y-1.5 max-h-48 overflow-y-auto">${itemsHtml}</div>
+                </div>
+            `;
+        }
+
+        function renderRepeatOffenderPanels(biodata, olderCases) {
             const stationsList = Array.isArray(biodata.stations) && biodata.stations.length > 0
                 ? biodata.stations.join(", ")
                 : "Lama xusin";
-            const previousCount = biodata.caseCount || 1;
-            const nextVisitNumber = previousCount + 1;
+            const previousCount = biodata.caseCount || olderCases.length || 1;
+            const currentVisitNum = previousCount + 1;
 
             const photoHtml = biodata.photoBase64
                 ? `<img src="${biodata.photoBase64}" alt="Sawirka Biodata" class="w-16 h-16 rounded-lg object-cover border border-red-300 shrink-0">`
                 : '';
 
-            repeatAlertBox.innerHTML = `
+            const olderCasesHtml = buildOlderCasesHtml(biodata, olderCases);
+
+            const summaryHtml = `
                 <div class="font-extrabold text-sm text-red-900 flex flex-wrap items-center justify-between gap-2">
-                    <span>⚠️ DIGNIIN: EEDAYSAHAAN WAA MARKII ${nextVisitNumber}-AAD (REPEAT OFFENDER) — BIODATA HORE AYAA LA HELAY</span>
+                    <span>⚠️ DIGNIIN: EEDAYSAHAAN WAA MARKII ${currentVisitNum}-AAD (REPEAT OFFENDER) — BIODATA HORE AYAA LA HELAY</span>
                     <span class="bg-red-700 text-white text-xs px-2.5 py-0.5 rounded-full shrink-0">${previousCount} Kiis oo Hore</span>
                 </div>
                 <div class="mt-2 flex items-start gap-3 text-xs text-red-950 bg-white/90 p-2.5 rounded-lg border border-red-200">
                     ${photoHtml}
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 flex-1">
-                        <p><strong>ID-ga Eedaysanaha:</strong> ${biodata.criminalId || biodata.id}</p>
-                        <p><strong>Magaca Biodata-ga Hore:</strong> ${biodata.fullName || 'Lama hayo'}</p>
-                        <p><strong>Telefoonka Biodata-ga:</strong> ${biodata.phone || 'Lama hayo'}</p>
-                        <p><strong>Faraha Keydsan:</strong> ${biodata.fingerprintTemplate || 'N/A'}</p>
-                        <p class="sm:col-span-2"><strong>Saldhigyadii Hore:</strong> ${stationsList}</p>
+                        <p><strong>ID-ga Eedaysanaha:</strong> ${escapeHtml(biodata.criminalId || biodata.id)}</p>
+                        <p><strong>Magaca Biodata-ga Hore:</strong> ${escapeHtml(biodata.fullName || 'Lama hayo')}</p>
+                        <p><strong>Telefoonka Biodata-ga:</strong> ${escapeHtml(biodata.phone || 'Lama hayo')}</p>
+                        <p><strong>Faraha Keydsan:</strong> ${escapeHtml(biodata.fingerprintTemplate || 'N/A')}</p>
+                        <p class="sm:col-span-2"><strong>Saldhigyadii Hore:</strong> ${escapeHtml(stationsList)}</p>
                     </div>
                 </div>
+                ${olderCasesHtml}
             `;
+
+            repeatAlertBox.innerHTML = summaryHtml;
             repeatAlertBox.classList.remove("hidden");
+
+            gartayModalContent.innerHTML = summaryHtml;
         }
+
+        function openGartayPopup(biodata, olderCases) {
+            renderRepeatOffenderPanels(biodata, olderCases);
+            gartayModal.classList.remove("hidden");
+        }
+
+        gartayConfirmBtn.addEventListener('click', () => {
+            gartayModal.classList.add("hidden");
+            fingerprintStatus.textContent = "Waad aqbashay ('Gartay'). Fadlan buuxi xogta kiiska cusub ee foomka hoose.";
+            fingerprintStatus.className = "text-xs text-amber-800 font-bold mt-1";
+        });
 
         async function handleFingerprintScan() {
             fingerprintStatus.textContent = "Fadlan faraha saar sensor-ka telefoonka...";
@@ -286,7 +467,7 @@
                     console.warn("Phone biometric prompt skipped/unavailable:", bioErr);
                 }
 
-                // Load saved fingers so tester can pick the exact same finger key for 2nd-time recognition
+                // Load saved fingers so tester can pick the exact same finger key for repeat recognition
                 let savedProfiles = [];
                 try {
                     savedProfiles = await getSavedFingerProfiles();
@@ -319,31 +500,21 @@
             fingerprintStatus.className = "text-xs text-blue-600 font-medium mt-1";
 
             try {
+                await refreshUserInfoRequests(currentKebeleId);
                 const existingCriminal = await lookupCriminalByFingerprint(normalized);
                 if (existingCriminal) {
                     matchedCriminalBiodata = existingCriminal;
+                    matchedOlderCases = await fetchOlderCasesForCriminal(existingCriminal.criminalId || existingCriminal.id, normalized);
 
-                    // Automatically retrieve and fill earlier biodata into form fields
-                    const nameField = document.getElementById('suspectName');
-                    const phoneField = document.getElementById('suspectPhone');
-                    if (existingCriminal.fullName) {
-                        nameField.value = existingCriminal.fullName;
-                    }
-                    if (existingCriminal.phone) {
-                        phoneField.value = existingCriminal.phone;
-                    }
-                    if (existingCriminal.photoBase64) {
-                        suspectImageBase64 = existingCriminal.photoBase64;
-                        suspectImagePreview.src = suspectImageBase64;
-                        suspectImagePreview.classList.remove('hidden');
-                    }
+                    // Do NOT auto-fill the form fields; show the "Gartay" pop-up with biodata & older cases as suggestion
+                    openGartayPopup(existingCriminal, matchedOlderCases);
 
-                    showRepeatOffenderAlert(existingCriminal);
-                    const nextVisit = (existingCriminal.caseCount || 1) + 1;
-                    fingerprintStatus.textContent = `Faraha waa la aqoonsaday (${existingCriminal.criminalId || existingCriminal.id}) — Waa markii ${nextVisit}-aad (Biodata hore waa la soo helay)!`;
+                    const nextVisit = (existingCriminal.caseCount || matchedOlderCases.length || 1) + 1;
+                    fingerprintStatus.textContent = `Faraha waa la aqoonsaday (${existingCriminal.criminalId || existingCriminal.id}) — Waa markii ${nextVisit}-aad. Guji 'Gartay' si aad u sii waddo.`;
                     fingerprintStatus.className = "text-xs text-red-700 font-bold mt-1";
                 } else {
                     matchedCriminalBiodata = null;
+                    matchedOlderCases = [];
                     repeatAlertBox.classList.add("hidden");
                     repeatAlertBox.innerHTML = "";
                     fingerprintStatus.textContent = "Far cusub (Markii 1-aad / First-Time): Biodata-ga cusub ayaa la keydin doonaa marka la diiwaan geliyo.";
@@ -368,6 +539,7 @@
             if (user) {
                 loginView.classList.add('hidden');
                 authHeader.classList.remove('hidden');
+                currentUserEmail = user.email || "";
                 userEmailDisplay.textContent = user.email;
 
                 try {
@@ -377,11 +549,13 @@
                         if (data.role === 'super_admin') {
                             adminDashboard.classList.remove('hidden');
                             loadSuperAdminFiles(db);
+                            loadSuperAdminInfoRequests(db);
                         } else {
                             stationDashboard.classList.remove('hidden');
                             currentKebeleId = data.kebeleId || data.kebeleid || 'KB-00';
                             document.getElementById('stationCodeDisplay').textContent = `Xarunta: ${currentKebeleId}`;
                             setAutomaticDate();
+                            await refreshUserInfoRequests(currentKebeleId);
                             loadStationCases(db, currentKebeleId);
                         }
                     } else {
@@ -602,6 +776,7 @@
         async function loadStationCases(database, kebele) {
             const container = document.getElementById('stationCasesList');
             try {
+                await refreshUserInfoRequests(kebele);
                 const q = query(collection(database, "occurrence_books"), where("kebeleid", "==", kebele));
                 const querySnapshot = await getDocs(q);
                 allStationCases = [];
@@ -634,32 +809,49 @@
                 const imgHtml = item.suspectImage
                     ? `<div class="mt-2"><img src="${item.suspectImage}" alt="Sawirka Eedaysanaha" class="w-20 h-20 object-cover rounded-lg border border-slate-200 shadow-xs"></div>`
                     : '';
+
+                const reqKey = item.criminalId || item.suspectFingerprint;
+                const reqObj = reqKey ? userInfoRequestsByCriminal[reqKey] : null;
+                const approvedFullAccess = reqObj && reqObj.status === "approved";
+
+                let accessBadgeOrBtn = "";
+                if (item.isRepeatOffender) {
+                    if (approvedFullAccess) {
+                        accessBadgeOrBtn = `<span class="text-xs px-2 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800">Full Info Approved</span>`;
+                    } else if (reqObj && reqObj.status === "pending") {
+                        accessBadgeOrBtn = `<span class="text-xs px-2 py-0.5 rounded-full font-bold bg-amber-100 text-amber-800">Info Request Pending</span>`;
+                    } else {
+                        accessBadgeOrBtn = `<button type="button" onclick="requestFullSuspectInfo('${escapeHtml(item.criminalId || '')}', '${escapeHtml(item.suspectFingerprint || '')}', '${escapeHtml(item.suspectName || '')}')" class="text-xs px-2.5 py-0.5 rounded-lg font-semibold bg-[#2563eb] hover:bg-blue-700 text-white transition">Request Full Information</button>`;
+                    }
+                }
+
                 const repeatBadge = item.isRepeatOffender
-                    ? `<span class="text-xs px-2 py-0.5 rounded-full font-bold bg-red-100 text-red-800">Repeat Offender (${item.priorCasesCount || 1} hore)</span>`
-                    : `<span class="text-xs px-2 py-0.5 rounded-full font-semibold bg-slate-200 text-slate-700">First-Time</span>`;
+                    ? `<span class="text-xs px-2 py-0.5 rounded-full font-bold bg-red-100 text-red-800">Repeat Offender (Markii ${item.visitNumber || ((item.priorCasesCount || 1) + 1)}-aad)</span>`
+                    : `<span class="text-xs px-2 py-0.5 rounded-full font-semibold bg-slate-200 text-slate-700">First-Time (Markii 1-aad)</span>`;
 
                 const div = document.createElement('div');
                 div.className = "p-4 border border-slate-200 rounded-xl bg-slate-50 space-y-2 shadow-sm text-sm";
                 div.innerHTML = `
                     <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-200 pb-1.5">
-                        <span class="font-bold text-slate-900 text-base">Eedaysane: ${item.suspectName || 'Lama yaqaan'} ${item.criminalId ? `(${item.criminalId})` : ''}</span>
-                        <div class="flex items-center gap-1.5">
+                        <span class="font-bold text-slate-900 text-base">Eedaysane: ${escapeHtml(item.suspectName || 'Lama yaqaan')} ${item.criminalId ? `(${escapeHtml(item.criminalId)})` : ''}</span>
+                        <div class="flex flex-wrap items-center gap-1.5">
                             ${repeatBadge}
-                            <span class="text-xs px-2.5 py-0.5 rounded-full font-semibold ${statusColor}">${item.status || 'Furan / Socda'}</span>
+                            ${accessBadgeOrBtn}
+                            <span class="text-xs px-2.5 py-0.5 rounded-full font-semibold ${statusColor}">${escapeHtml(item.status || 'Furan / Socda')}</span>
                         </div>
                     </div>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-slate-700">
-                        <p><strong>Dacwoodaha:</strong> ${dacwoodeName} (${dacwoodePhone})</p>
-                        <p><strong>Lambarka Eedaysanaha:</strong> ${item.suspectPhone || 'Ikhtiyaari / Lama hayo'}</p>
+                        <p><strong>Dacwoodaha:</strong> ${escapeHtml(dacwoodeName)} (${escapeHtml(dacwoodePhone)})</p>
+                        <p><strong>Lambarka Eedaysanaha:</strong> ${escapeHtml(item.suspectPhone || 'Ikhtiyaari / Lama hayo')}</p>
                     </div>
                     ${imgHtml}
                     <p class="text-xs text-slate-700 bg-blue-50/70 px-2.5 py-1.5 rounded-lg border border-blue-100">
-                        <strong>Faraha Eedaysanaha:</strong> ${fingerprintText}
+                        <strong>Faraha Eedaysanaha:</strong> ${escapeHtml(fingerprintText)}
                     </p>
-                    <p class="text-slate-600 bg-white p-2.5 rounded-lg border border-slate-200"><strong>Faahfaahin:</strong> ${item.description || ''}</p>
+                    <p class="text-slate-600 bg-white p-2.5 rounded-lg border border-slate-200"><strong>Faahfaahin:</strong> ${escapeHtml(item.description || '')}</p>
                     <div class="text-xs text-slate-500 flex justify-between pt-1">
-                        <span>Sarkaalka Diiwaan Geliyay: ${item.officerName || 'Lama hayo'}</span>
-                        <span class="text-slate-400">${item.date || ''}</span>
+                        <span>Sarkaalka Diiwaan Geliyay: ${escapeHtml(item.officerName || 'Lama hayo')}</span>
+                        <span class="text-slate-400">${escapeHtml(item.date || '')}</span>
                     </div>
                     <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
                         <span class="text-xs font-bold text-slate-700">Bedel Xaaladda:</span>
@@ -715,6 +907,81 @@
             });
         }
 
+        window.decideSuspectInfoRequest = async (requestId, decision) => {
+            try {
+                await updateDoc(doc(db, "suspect_info_requests", requestId), {
+                    status: decision, // 'approved' or 'declined'
+                    reviewedByEmail: currentUserEmail || "",
+                    reviewedAt: serverTimestamp()
+                });
+                alert(decision === 'approved'
+                    ? "Codsiga xogta buuxda waa la ogolaaday (Accepted)."
+                    : "Codsiga xogta buuxda waa la diiday (Declined)."
+                );
+                loadSuperAdminInfoRequests(db);
+            } catch (err) {
+                alert("Cilad ayaa dhacday cusboonaysiinta codsiga: " + err.message);
+            }
+        };
+
+        async function loadSuperAdminInfoRequests(database) {
+            const container = document.getElementById('superAdminInfoRequestsContainer');
+            if (!container) return;
+
+            try {
+                const snap = await getDocs(collection(database, "suspect_info_requests"));
+                const requests = [];
+                snap.forEach((d) => {
+                    requests.push({ id: d.id, ...d.data() });
+                });
+
+                if (requests.length === 0) {
+                    container.innerHTML = `<p class="text-slate-500 text-sm text-center py-4">Ma jiraan codsiyo xog eedeysane ah oo soo dhacay.</p>`;
+                    return;
+                }
+
+                requests.sort((a, b) => {
+                    if (a.status === 'pending' && b.status !== 'pending') return -1;
+                    if (a.status !== 'pending' && b.status === 'pending') return 1;
+                    return 0;
+                });
+
+                container.innerHTML = "";
+                requests.forEach((req) => {
+                    const statusBadge = req.status === 'approved'
+                        ? `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800">La Ogolaaday (Approved)</span>`
+                        : req.status === 'declined'
+                            ? `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-red-100 text-red-800">La Diiday (Declined)</span>`
+                            : `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold bg-amber-100 text-amber-800">Cusub / Sugaya (Pending)</span>`;
+
+                    const card = document.createElement('div');
+                    card.className = "p-4 rounded-xl border border-slate-200 bg-white shadow-xs space-y-2 text-sm";
+                    card.innerHTML = `
+                        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                            <div>
+                                <p class="font-bold text-slate-900">Eedaysane: ${escapeHtml(req.suspectName || 'Lama yaqaan')} ${req.criminalId ? `(${escapeHtml(req.criminalId)})` : ''}</p>
+                                <p class="text-xs text-slate-500">Saldhigga Codsaday: <strong>${escapeHtml(req.kebeleid || 'N/A')}</strong> · Isticmaalaha: ${escapeHtml(req.requestedByEmail || 'N/A')}</p>
+                            </div>
+                            ${statusBadge}
+                        </div>
+                        <p class="text-xs text-slate-600 font-mono">Faraha / Template: ${escapeHtml(req.fingerprintTemplate || 'N/A')}</p>
+                        <div class="flex flex-wrap items-center gap-2 pt-1">
+                            <button type="button" onclick="decideSuspectInfoRequest('${req.id}', 'approved')" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition">
+                                Ogolaaw (Accept)
+                            </button>
+                            <button type="button" onclick="decideSuspectInfoRequest('${req.id}', 'declined')" class="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold transition">
+                                Diid (Decline)
+                            </button>
+                        </div>
+                    `;
+                    container.appendChild(card);
+                });
+            } catch (err) {
+                console.error("Error loading super admin info requests:", err);
+                container.innerHTML = `<p class="text-red-500 text-sm text-center py-4">Cilad ayaa ka dhacday soo dejinta codsiyada.</p>`;
+            }
+        }
+
         async function loadSuperAdminFiles(database) {
             const filesContainer = document.getElementById('superAdminFilesContainer');
             if (!filesContainer) return;
@@ -752,23 +1019,23 @@
                         const imgHtml = item.suspectImage
                             ? `<div class="mt-2"><img src="${item.suspectImage}" alt="Sawirka Eedaysanaha" class="w-20 h-20 object-cover rounded-lg border border-slate-200 shadow-xs"></div>`
                             : '';
-                        const repeatTag = item.isRepeatOffender ? ` · <span class="text-red-700 font-bold">Repeat (${item.priorCasesCount || 1} hore)</span>` : '';
+                        const repeatTag = item.isRepeatOffender ? ` · <span class="text-red-700 font-bold">Repeat (Markii ${item.visitNumber || ((item.priorCasesCount || 1) + 1)}-aad)</span>` : '';
 
                         casesHtml += `
                             <div class="p-3 bg-white border-t border-slate-200 space-y-1 text-sm">
                                 <div class="flex justify-between items-center font-bold text-slate-900">
-                                    <span>Eedaysane: ${item.suspectName || 'Lama yaqaan'} ${item.criminalId ? `(${item.criminalId})` : ''}${repeatTag}</span>
+                                    <span>Eedaysane: ${escapeHtml(item.suspectName || 'Lama yaqaan')} ${item.criminalId ? `(${escapeHtml(item.criminalId)})` : ''}${repeatTag}</span>
                                     <div class="flex items-center space-x-2">
-                                        <span class="text-xs px-2 py-0.5 rounded-full font-semibold ${statusColor}">${item.status || 'Furan / Socda'}</span>
+                                        <span class="text-xs px-2 py-0.5 rounded-full font-semibold ${statusColor}">${escapeHtml(item.status || 'Furan / Socda')}</span>
                                         <button onclick="deleteCaseRecord('${item.id}', this)" class="bg-red-600 hover:bg-red-700 text-white px-2.5 py-0.5 rounded text-xs font-semibold">Tirtir</button>
                                     </div>
                                 </div>
-                                <p><strong>Dacwoodaha:</strong> ${dacwoodeName} (${dacwoodePhone})</p>
-                                <p><strong>Lambarka Eedaysanaha:</strong> ${item.suspectPhone || 'Ikhtiyaari / Lama hayo'}</p>
-                                <p><strong>Faraha Eedaysanaha:</strong> ${fingerprintText}</p>
+                                <p><strong>Dacwoodaha:</strong> ${escapeHtml(dacwoodeName)} (${escapeHtml(dacwoodePhone)})</p>
+                                <p><strong>Lambarka Eedaysanaha:</strong> ${escapeHtml(item.suspectPhone || 'Ikhtiyaari / Lama hayo')}</p>
+                                <p><strong>Faraha Eedaysanaha:</strong> ${escapeHtml(fingerprintText)}</p>
                                 ${imgHtml}
-                                <p class="text-slate-600"><strong>Faahfaahin:</strong> ${item.description || ''}</p>
-                                <p class="text-xs text-slate-500 pt-1">Sarkaalka Diiwaan Geliyay: ${item.officerName || 'Lama hayo'} | Taariikhda: ${item.date || ''}</p>
+                                <p class="text-slate-600"><strong>Faahfaahin:</strong> ${escapeHtml(item.description || '')}</p>
+                                <p class="text-xs text-slate-500 pt-1">Sarkaalka Diiwaan Geliyay: ${escapeHtml(item.officerName || 'Lama hayo')} | Taariikhda: ${escapeHtml(item.date || '')}</p>
                             </div>
                         `;
                     });
@@ -776,7 +1043,7 @@
                     fileBox.innerHTML = `
                         <button onclick="this.nextElementSibling.classList.toggle('hidden')" class="w-full px-4 py-3 bg-blue-50 hover:bg-blue-100 flex justify-between items-center font-bold text-slate-900 text-left transition">
                             <span class="flex items-center space-x-2">
-                                <span>📁 Faylka Saldhigga: <strong class="text-blue-600">${kebele}</strong></span>
+                                <span>📁 Faylka Saldhigga: <strong class="text-blue-600">${escapeHtml(kebele)}</strong></span>
                                 <span class="bg-blue-100 text-blue-800 text-xs px-2 py-0.5 rounded-full">${cases.length} Kiis</span>
                             </span>
                             <span class="text-xs text-slate-500">Gujis si aad u furto / u xirto ▼</span>
@@ -793,6 +1060,18 @@
     </script>
 </head>
 <body class="bg-[#f8fafc] font-sans text-slate-900 min-h-screen flex flex-col justify-between">
+
+    <!-- "GARTAY" REPEAT OFFENDER POP-UP MODAL -->
+    <div id="gartayModal" class="hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+        <div class="bg-white max-w-2xl w-full rounded-2xl border-2 border-red-400 shadow-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div id="gartayModalContent"></div>
+            <div class="pt-2 border-t border-slate-200 flex justify-end">
+                <button type="button" id="gartayConfirmBtn" class="bg-red-700 hover:bg-red-800 text-white font-bold px-6 py-2.5 rounded-xl text-sm transition shadow-xs">
+                    Gartay
+                </button>
+            </div>
+        </div>
+    </div>
 
     <!-- HEADER BAR FOR LOGGED-IN USERS -->
     <header id="authHeader" class="hidden bg-white border-b border-slate-200 shadow-xs">
@@ -925,7 +1204,7 @@
                         </div>
                     </div>
 
-                    <!-- REPEAT OFFENDER ALERT BOX -->
+                    <!-- INLINE REPEAT OFFENDER SUMMARY & SUGGESTION BOX (AFTER DISMISSING MODAL) -->
                     <div id="repeatOffenderAlert" class="hidden p-4 rounded-xl border-2 border-red-400 bg-red-50"></div>
 
                     <!-- PHONE BIOMETRIC SCANNER ACTION BAR (FOR TESTING) -->
@@ -999,10 +1278,19 @@
             </div>
         </div>
 
-        <!-- SUPER ADMIN PANEL WITH FOLDERS/FILES PER KEBELE -->
+        <!-- SUPER ADMIN PANEL WITH FOLDERS/FILES PER KEBELE & INFO REQUESTS -->
         <div id="adminDashboard" class="hidden space-y-6">
-            <div class="bg-white p-6 rounded-xl shadow-xs border border-slate-200 space-y-4">
+            <div class="bg-white p-6 rounded-xl shadow-xs border border-slate-200 space-y-6">
                 <h3 class="text-xl font-bold text-slate-900 border-b border-slate-200 pb-2">Guddiga Maamulka Sare (Super Admin)</h3>
+
+                <!-- UPCOMING SUSPECT FULL INFORMATION REQUESTS -->
+                <div class="bg-amber-50/60 p-4 rounded-xl border border-amber-200 space-y-3">
+                    <h4 class="font-bold text-sm text-slate-900">🔔 Codsiyada Xogta Buuxda ee Eedaysanayaasha (Suspect Information Requests)</h4>
+                    <p class="text-xs text-slate-600">Saldhigyada codsada xogta buuxda ee kiis hore ayaad halkan ka aqbalaysaa (Accept) ama ka diidaysaa (Decline).</p>
+                    <div id="superAdminInfoRequestsContainer" class="space-y-2.5 max-h-[420px] overflow-y-auto">
+                        <p class="text-slate-500 text-sm text-center py-3">Codsiyada waa la soo dejinayaa...</p>
+                    </div>
+                </div>
 
                 <div class="bg-slate-50 p-4 rounded-xl border border-slate-200">
                     <h4 class="font-bold text-sm text-slate-800 mb-3">➕ Abuur Akoon Saldhig / Qaballe</h4>
